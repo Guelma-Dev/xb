@@ -1,1 +1,9 @@
-{"apkUrl":"https://guelma-dev.github.io/xb/university-meals.apk","mandatory":false,"notes":"تصميم جديد لشاشات حجوزاتي والوجبات والإشعارات: شريط أيام وبطاقات وجبات بحالة الحجز، اختيار الوجبات بتواريخ الأسبوع، ومركز إشعارات بعدّاد وتمييز الكل كمقروء.","sha256":"84302be90301adc89f64970e966db2a195ac4b8fa8f01812b89bb3aafbbe12de","size":710519,"versionCode":29,"versionName":"2.4.1"}
+{
+  "versionCode": 30,
+  "versionName": "2.4.2",
+  "apkUrl": "https://guelma-dev.github.io/xb/university-meals.apk",
+  "size": 710519,
+  "sha256": "e7f1242225f327aa65f8774f469a4b6325f674baf39037f7172b2f49e85d1492",
+  "mandatory": false,
+  "notes": "التحديثات والإعلانات توصلك فورا عند فتح التطبيق، وإشعار عند وصول تحديث جديد. تحسينات أمان وسياسة خصوصية منشورة."
+}
