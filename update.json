@@ -1,0 +1,9 @@
+{
+  "versionCode": 28,
+  "versionName": "2.4.0",
+  "apkUrl": "https://guelma-dev.github.io/xb/university-meals.apk",
+  "size": 706205,
+  "sha256": "3a93e7cd8ce02dcf1e337ef65acf1074614c9bf6d96c2c482b7a53786ad1962a",
+  "mandatory": false,
+  "notes": ["مركز إشعارات جديد داخل التطبيق", "التحديثات والإعلانات تصلك مباشرة", "تحسينات عامة"]
+}
