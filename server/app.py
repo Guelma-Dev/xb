@@ -1,0 +1,223 @@
+#!/usr/bin/env python3
+"""University Meals backend: anonymous install stats + announcements + FCM push.
+
+Privacy: stores only a random anonymous installId, app version, wilaya code
+and timestamps. No names, matricules or passwords ever.
+Storage: local JSON file (Render free-tier disk is ephemeral; stats reset on
+redeploy/restart — accepted limitation until a persistent DB is added).
+"""
+import base64
+import hmac
+import json
+import os
+import re
+import threading
+import time
+import urllib.parse
+import urllib.request
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+DATA_FILE = os.environ.get("DATA_FILE", "data.json")
+ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "")
+FCM_TOPIC = "announcements"
+_lock = threading.Lock()
+INSTALL_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
+
+
+def now_iso():
+    return datetime.now(timezone.utc).isoformat()
+
+
+def load():
+    try:
+        with open(DATA_FILE, encoding="utf-8") as fh:
+            return json.load(fh)
+    except Exception:
+        return {"installs": {}, "announcements": []}
+
+
+def save(data):
+    tmp = DATA_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, ensure_ascii=False)
+    os.replace(tmp, DATA_FILE)
+
+
+# ---- FCM HTTP v1 via service account (optional) ----
+_fcm_token = {"value": None, "exp": 0}
+
+
+def fcm_access_token(sa):
+    if _fcm_token["value"] and time.time() < _fcm_token["exp"] - 60:
+        return _fcm_token["value"]
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import padding
+
+    def b64(obj):
+        raw = json.dumps(obj, separators=(",", ":")).encode()
+        return base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
+
+    iat = int(time.time())
+    unsigned = b64({"alg": "RS256", "typ": "JWT"}) + "." + b64({
+        "iss": sa["client_email"],
+        "scope": "https://www.googleapis.com/auth/firebase.messaging",
+        "aud": "https://oauth2.googleapis.com/token",
+        "iat": iat, "exp": iat + 3600,
+    })
+    key = serialization.load_pem_private_key(sa["private_key"].encode(), None)
+    sig = key.sign(unsigned.encode(), padding.PKCS1v15(), hashes.SHA256())
+    jwt = unsigned + "." + base64.urlsafe_b64encode(sig).rstrip(b"=").decode()
+    body = urllib.parse.urlencode({
+        "grant_type": "urn:ietf:params:oauth:grant-type:jwt-bearer",
+        "assertion": jwt,
+    }).encode()
+    req = urllib.request.Request("https://oauth2.googleapis.com/token", data=body)
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        tok = json.loads(resp.read())
+    _fcm_token["value"] = tok["access_token"]
+    _fcm_token["exp"] = time.time() + int(tok.get("expires_in", 3600))
+    return _fcm_token["value"]
+
+
+def send_fcm(title, body_text):
+    """Returns (sent: bool, detail: str). Missing service account = graceful."""
+    raw = os.environ.get("FIREBASE_SERVICE_ACCOUNT_JSON", "").strip()
+    if not raw:
+        return False, "firebase_not_configured"
+    try:
+        sa = json.loads(raw)
+        token = fcm_access_token(sa)
+        payload = json.dumps({"message": {
+            "topic": FCM_TOPIC,
+            "notification": {"title": title, "body": body_text},
+            "data": {"type": "announcement", "title": title, "body": body_text},
+            "android": {"priority": "high"},
+        }}).encode()
+        url = ("https://fcm.googleapis.com/v1/projects/"
+               f"{sa['project_id']}/messages:send")
+        req = urllib.request.Request(url, data=payload, method="POST")
+        req.add_header("Authorization", "Bearer " + token)
+        req.add_header("Content-Type", "application/json")
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            resp.read()
+        return True, "sent"
+    except Exception as exc:  # never break announce on FCM failure
+        return False, f"fcm_error: {type(exc).__name__}"
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def reply(self, code, obj):
+        body = json.dumps(obj, ensure_ascii=False).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Admin-Password")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def read_json(self):
+        try:
+            length = int(self.headers.get("Content-Length", 0))
+            if length <= 0 or length > 65536:
+                return {}
+            return json.loads(self.rfile.read(length) or b"{}")
+        except Exception:
+            return {}
+
+    def admin_ok(self):
+        given = self.headers.get("X-Admin-Password", "")
+        return bool(ADMIN_PASSWORD) and hmac.compare_digest(given, ADMIN_PASSWORD)
+
+    def do_OPTIONS(self):
+        self.reply(204, {})
+
+    def do_GET(self):
+        path = urllib.parse.urlparse(self.path).path
+        if path in ("/", "/health"):
+            return self.reply(200, {"ok": True, "service": "university-meals",
+                                    "fcm": bool(os.environ.get(
+                                        "FIREBASE_SERVICE_ACCOUNT_JSON"))})
+        if path == "/announcements":
+            with _lock:
+                items = load()["announcements"][-20:][::-1]
+            return self.reply(200, {"announcements": items})
+        if path == "/stats":
+            if not self.admin_ok():
+                return self.reply(401, {"error": "unauthorized"})
+            with _lock:
+                data = load()
+            installs = data["installs"].values()
+            today = now_iso()[:10]
+            week_ago = time.time() - 7 * 86400
+            versions, wilayas = {}, {}
+            active_today = active_week = 0
+            for inst in installs:
+                versions[inst.get("version", "?")] = versions.get(inst.get("version", "?"), 0) + 1
+                w = str(inst.get("wilaya", "?"))
+                wilayas[w] = wilayas.get(w, 0) + 1
+                if inst.get("lastSeen", "")[:10] == today:
+                    active_today += 1
+                try:
+                    seen = datetime.fromisoformat(inst["lastSeen"]).timestamp()
+                    if seen >= week_ago:
+                        active_week += 1
+                except Exception:
+                    pass
+            return self.reply(200, {
+                "totalInstalls": len(data["installs"]),
+                "activeToday": active_today,
+                "activeWeek": active_week,
+                "versions": versions,
+                "wilayas": wilayas,
+                "announcements": len(data["announcements"]),
+            })
+        return self.reply(404, {"error": "not_found"})
+
+    def do_POST(self):
+        path = urllib.parse.urlparse(self.path).path
+        body = self.read_json()
+        if path in ("/register", "/ping"):
+            install_id = str(body.get("installId", ""))
+            if not INSTALL_ID_RE.match(install_id):
+                return self.reply(400, {"error": "bad_install_id"})
+            with _lock:
+                data = load()
+                inst = data["installs"].get(install_id)
+                if inst is None:
+                    inst = {"firstSeen": now_iso()}
+                    data["installs"][install_id] = inst
+                inst["lastSeen"] = now_iso()
+                if body.get("version"):
+                    inst["version"] = str(body["version"])[:20]
+                if body.get("wilaya") is not None:
+                    inst["wilaya"] = str(body["wilaya"])[:10]
+                save(data)
+            return self.reply(200, {"ok": True})
+        if path == "/announce":
+            if not self.admin_ok():
+                return self.reply(401, {"error": "unauthorized"})
+            title = str(body.get("title", "")).strip()[:120]
+            text = str(body.get("body", "")).strip()[:1000]
+            if not title or not text:
+                return self.reply(400, {"error": "title_and_body_required"})
+            item = {"id": int(time.time() * 1000), "title": title,
+                    "body": text, "at": now_iso()}
+            with _lock:
+                data = load()
+                data["announcements"].append(item)
+                data["announcements"] = data["announcements"][-50:]
+                save(data)
+            sent, detail = send_fcm(title, text)
+            return self.reply(200, {"ok": True, "fcmSent": sent, "detail": detail,
+                                    "announcement": item})
+        return self.reply(404, {"error": "not_found"})
+
+
+if __name__ == "__main__":
+    port = int(os.environ.get("PORT", "10000"))
+    ThreadingHTTPServer(("0.0.0.0", port), Handler).serve_forever()
