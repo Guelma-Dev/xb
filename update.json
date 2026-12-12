@@ -1,9 +1,9 @@
 {
-  "versionCode": 31,
-  "versionName": "2.5.0",
+  "versionCode": 32,
+  "versionName": "2.5.1",
   "apkUrl": "https://guelma-dev.github.io/xb/university-meals.apk",
   "size": 693901,
-  "sha256": "f2b35b19e2ce53ef1483f90c10e6a2763a466fa4e4f7cff0daf8edda8e9863d8",
+  "sha256": "8423642d2ff83e434811179c6772bc0bafafdf18ab7eb28c4ccfb6c655595053",
   "mandatory": false,
-  "notes": "نسخة معاد بناؤها بشكل نظيف وقياسي، بصلاحيات أخف ومنبهات مرنة. نفس الحجز والتصميم والبيانات محفوظة."
+  "notes": "تحديث لإصلاح بعض المشاكل"
 }
