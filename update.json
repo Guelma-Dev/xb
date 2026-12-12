@@ -1,9 +1,9 @@
 {
-  "versionCode": 30,
-  "versionName": "2.4.2",
+  "versionCode": 31,
+  "versionName": "2.5.0",
   "apkUrl": "https://guelma-dev.github.io/xb/university-meals.apk",
-  "size": 710519,
-  "sha256": "e7f1242225f327aa65f8774f469a4b6325f674baf39037f7172b2f49e85d1492",
+  "size": 693901,
+  "sha256": "f2b35b19e2ce53ef1483f90c10e6a2763a466fa4e4f7cff0daf8edda8e9863d8",
   "mandatory": false,
-  "notes": "التحديثات والإعلانات توصلك فورا عند فتح التطبيق، وإشعار عند وصول تحديث جديد. تحسينات أمان وسياسة خصوصية منشورة."
+  "notes": "نسخة معاد بناؤها بشكل نظيف وقياسي، بصلاحيات أخف ومنبهات مرنة. نفس الحجز والتصميم والبيانات محفوظة."
 }
