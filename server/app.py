@@ -619,8 +619,11 @@ class Handler(BaseHTTPRequestHandler):
             on = bool(body.get("on")) and bool(text)
             with _lock:
                 data = load()
+                raw_w = str(body.get("wilaya", ""))
+                raw_w = raw_w.translate(str.maketrans("٠١٢٣٤٥٦٧٨٩", "0123456789"))
+                digits = "".join(c for c in raw_w if c.isdigit())[:2]
                 data["banner"] = {"on": on, "text": text,
-                                  "wilaya": str(body.get("wilaya", ""))[:10],
+                                  "wilaya": digits,
                                   "id": int(time.time() * 1000)}
                 save(data)
                 b = data["banner"]
