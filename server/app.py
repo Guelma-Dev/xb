@@ -157,11 +157,16 @@ def save(data):
 
 
 def db_probe():
-    """True/False real connectivity (health endpoint), False if unconfigured."""
+    """Quick real-connectivity check for /health (Render health-check path):
+    single attempt, short timeout, never blocks the health reply for long."""
     if not DATABASE_URL:
         return False
     try:
-        _db_retry(lambda cur: cur.execute("SELECT 1"))
+        import psycopg
+        with psycopg.connect(DATABASE_URL, connect_timeout=5) as conn, \
+                conn.cursor() as cur:
+            cur.execute("SELECT 1")
+            cur.fetchone()
         return True
     except Exception:
         return False
@@ -324,11 +329,12 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(500, {"error": "internal"})
 
     def _do_get(self):
-        try:
-            process_due()
-        except Exception:
-            pass
         path = urllib.parse.urlparse(self.path).path
+        if path not in ("/", "/health"):
+            try:
+                process_due()
+            except Exception:
+                pass
         if path in ("/", "/health"):
             return self.reply(200, {"ok": True, "service": "university-meals",
                                     "fcm": bool(os.environ.get(
