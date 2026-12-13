@@ -3,8 +3,9 @@
 
 Privacy: stores only a random anonymous installId, app version, wilaya code
 and timestamps. No names, matricules or passwords ever.
-Storage: local JSON file (Render free-tier disk is ephemeral; stats reset on
-redeploy/restart — accepted limitation until a persistent DB is added).
+Storage: Postgres (DATABASE_URL) single-row JSONB, so stats/announcements
+survive redeploys/restarts. Falls back to a local JSON file when no
+DATABASE_URL is set (local dev).
 """
 import base64
 import hmac
@@ -29,7 +30,36 @@ def now_iso():
     return datetime.now(timezone.utc).isoformat()
 
 
+DATABASE_URL = os.environ.get("DATABASE_URL", "")
+_db_ready = False
+
+
+def _db():
+    import psycopg
+    return psycopg.connect(DATABASE_URL, connect_timeout=10)
+
+
+def _db_init(cur):
+    global _db_ready
+    if not _db_ready:
+        cur.execute("CREATE TABLE IF NOT EXISTS kv ("
+                    "id int PRIMARY KEY, data jsonb NOT NULL)")
+        _db_ready = True
+
+
 def load():
+    if DATABASE_URL:
+        try:
+            with _db() as conn, conn.cursor() as cur:
+                _db_init(cur)
+                cur.execute("SELECT data FROM kv WHERE id=1")
+                row = cur.fetchone()
+                conn.commit()
+                if row:
+                    return row[0]
+                return {"installs": {}, "announcements": []}
+        except Exception:
+            pass  # fall through to file fallback
     try:
         with open(DATA_FILE, encoding="utf-8") as fh:
             return json.load(fh)
@@ -38,6 +68,18 @@ def load():
 
 
 def save(data):
+    if DATABASE_URL:
+        try:
+            with _db() as conn, conn.cursor() as cur:
+                _db_init(cur)
+                cur.execute(
+                    "INSERT INTO kv (id, data) VALUES (1, %s::jsonb) "
+                    "ON CONFLICT (id) DO UPDATE SET data=EXCLUDED.data",
+                    (json.dumps(data, ensure_ascii=False),))
+                conn.commit()
+                return
+        except Exception:
+            pass  # fall through to file fallback
     tmp = DATA_FILE + ".tmp"
     with open(tmp, "w", encoding="utf-8") as fh:
         json.dump(data, fh, ensure_ascii=False)
@@ -141,7 +183,8 @@ class Handler(BaseHTTPRequestHandler):
         if path in ("/", "/health"):
             return self.reply(200, {"ok": True, "service": "university-meals",
                                     "fcm": bool(os.environ.get(
-                                        "FIREBASE_SERVICE_ACCOUNT_JSON"))})
+                                        "FIREBASE_SERVICE_ACCOUNT_JSON")),
+                                    "db": bool(DATABASE_URL)})
         if path == "/announcements":
             with _lock:
                 items = load()["announcements"][-20:][::-1]
