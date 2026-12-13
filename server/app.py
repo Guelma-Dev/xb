@@ -98,8 +98,15 @@ def _connect(timeout=10):
                                    socket.SOCK_STREAM)
         _ipv4_cache.update(host=direct, addr=infos[0][4][0], at=now)
     endpoint = direct.split(".")[0]
+    # channel_binding=require in the Neon URL breaks SCRAM auth when
+    # hostaddr pinning is used; drop it (TLS still required by sslmode).
+    parts = urllib.parse.urlparse(DATABASE_URL)
+    query = [(k, v) for k, v in urllib.parse.parse_qsl(parts.query)
+             if k != "channel_binding"]
+    conninfo = urllib.parse.urlunparse(
+        parts._replace(query=urllib.parse.urlencode(query)))
     return psycopg.connect(
-        DATABASE_URL, connect_timeout=timeout, host=direct,
+        conninfo, connect_timeout=timeout, host=direct,
         hostaddr=_ipv4_cache["addr"],
         options="endpoint=%s -c statement_timeout=8000" % endpoint)
 
