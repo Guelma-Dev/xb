@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """University Meals backend: anonymous install stats + announcements + FCM push.
 
-Privacy: stores only a random anonymous installId, app version, wilaya code
+Privacy: stores only a random anonymous installId, app version, wilaya code,
+residence name
 and timestamps. No names, matricules or passwords ever.
 Storage: Postgres (DATABASE_URL) single-row JSONB, so stats/announcements
 survive redeploys/restarts. Falls back to a local JSON file when no
@@ -455,12 +456,15 @@ class Handler(BaseHTTPRequestHandler):
             installs = data["installs"].values()
             today = now_iso()[:10]
             week_ago = time.time() - 7 * 86400
-            versions, wilayas = {}, {}
+            versions, wilayas, residences_raw = {}, {}, {}
             active_today = active_week = 0
             for inst in installs:
                 versions[inst.get("version", "?")] = versions.get(inst.get("version", "?"), 0) + 1
                 w = wilaya_label(inst.get("wilaya", ""))
                 wilayas[w] = wilayas.get(w, 0) + 1
+                res = str(inst.get("residence", "") or "").strip()
+                if res:
+                    residences_raw[res] = residences_raw.get(res, 0) + 1
                 if inst.get("lastSeen", "")[:10] == today:
                     active_today += 1
                 try:
@@ -504,6 +508,18 @@ class Handler(BaseHTTPRequestHandler):
                 if h.get("outcome") != "ok" and h.get("error"):
                     errors[h["error"]] = errors.get(h["error"], 0) + 1
             last_errors = sorted(errors.items(), key=lambda kv: -kv[1])[:5]
+            # Top residences; small groups (<3) merge into أخرى so a
+            # tiny count never points at identifiable students.
+            residences = {}
+            other_res = 0
+            for name, n in sorted(residences_raw.items(),
+                                  key=lambda kv: -kv[1]):
+                if n >= 3:
+                    residences[name] = n
+                else:
+                    other_res += n
+            if other_res:
+                residences["أخرى"] = other_res
             return self.reply(200, {
                 "bookingHealth": {"today": hsum(1), "week": hsum(7),
                                   "lastErrors": [{"error": k, "count": v}
@@ -514,6 +530,7 @@ class Handler(BaseHTTPRequestHandler):
                 "activeWeek": active_week,
                 "versions": versions,
                 "wilayas": wilayas,
+                "residences": residences,
                 "announcements": len(data["announcements"]),
             })
         return self.reply(404, {"error": "not_found"})
@@ -536,6 +553,8 @@ class Handler(BaseHTTPRequestHandler):
                     inst["version"] = str(body["version"])[:20]
                 if body.get("wilaya") is not None:
                     inst["wilaya"] = str(body["wilaya"])[:10]
+                if body.get("residence"):
+                    inst["residence"] = str(body["residence"]).strip()[:120]
                 save(data)
             return self.reply(200, {"ok": True})
         if path == "/admin/delete-install":
