@@ -156,19 +156,27 @@ def save(data):
     os.replace(tmp, DATA_FILE)
 
 
+_db_status = {"ok": None, "at": 0.0}
+
+
 def db_probe():
-    """Quick real-connectivity check for /health (Render health-check path):
-    single attempt, short timeout, never blocks the health reply for long."""
+    """Real-connectivity check; result cached for /health. Render's health
+    checker disconnects after a few seconds, so /health itself must reply
+    instantly from cache and never wait on Neon (a synchronous probe kept
+    the 2026-12-13 deploy stuck in update_in_progress)."""
     if not DATABASE_URL:
+        _db_status.update(ok=False, at=time.time())
         return False
     try:
         import psycopg
-        with psycopg.connect(DATABASE_URL, connect_timeout=5) as conn, \
+        with psycopg.connect(DATABASE_URL, connect_timeout=10) as conn, \
                 conn.cursor() as cur:
             cur.execute("SELECT 1")
             cur.fetchone()
+        _db_status.update(ok=True, at=time.time())
         return True
     except Exception:
+        _db_status.update(ok=False, at=time.time())
         return False
 
 
@@ -250,6 +258,10 @@ def _scheduler_loop():
     while True:
         time.sleep(30)
         try:
+            db_probe()
+        except Exception:
+            pass
+        try:
             process_due()
         except Exception:
             pass
@@ -293,8 +305,11 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Admin-Password")
         self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
 
     def read_json(self):
         try:
@@ -339,7 +354,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, {"ok": True, "service": "university-meals",
                                     "fcm": bool(os.environ.get(
                                         "FIREBASE_SERVICE_ACCOUNT_JSON")),
-                                    "db": db_probe()})
+                                    "db": bool(DATABASE_URL),
+                                    "dbOk": _db_status["ok"]})
         if path == "/announcements":
             with _lock:
                 items = [a for a in load()["announcements"]
