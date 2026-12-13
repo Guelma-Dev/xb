@@ -88,16 +88,18 @@ def _connect(timeout=10):
     the IPv4 address while host= in the URL keeps TLS SNI/cert checks."""
     import psycopg
     host = urllib.parse.urlparse(DATABASE_URL).hostname
+    # Use the direct (non-pooler) endpoint host: with hostaddr pinning,
+    # the pooler SNI/endpoint routing rejects auth. Single instance
+    # does not need PgBouncer pooling.
+    direct = host.replace("-pooler", "")
     now = time.time()
-    if _ipv4_cache["host"] != host or now - _ipv4_cache["at"] > 300:
-        infos = socket.getaddrinfo(host, 5432, socket.AF_INET,
+    if _ipv4_cache["host"] != direct or now - _ipv4_cache["at"] > 300:
+        infos = socket.getaddrinfo(direct, 5432, socket.AF_INET,
                                    socket.SOCK_STREAM)
-        _ipv4_cache.update(host=host, addr=infos[0][4][0], at=now)
-    # hostaddr breaks Neon's SNI endpoint routing, so pass the endpoint
-    # id explicitly (first hostname label, minus the -pooler suffix).
-    endpoint = host.split(".")[0]
+        _ipv4_cache.update(host=direct, addr=infos[0][4][0], at=now)
+    endpoint = direct.split(".")[0]
     return psycopg.connect(
-        DATABASE_URL, connect_timeout=timeout,
+        DATABASE_URL, connect_timeout=timeout, host=direct,
         hostaddr=_ipv4_cache["addr"],
         options="endpoint=%s -c statement_timeout=8000" % endpoint)
 
