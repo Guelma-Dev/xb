@@ -472,7 +472,7 @@ class Handler(BaseHTTPRequestHandler):
             health = data.get("bookingHealth", [])
             def hsum(days):
                 cut = time.time() - days * 86400
-                ok = partial = fail = 0
+                ok = partial = fail = skipped = 0
                 for h in health:
                     try:
                         ts = datetime.fromisoformat(h["at"]).timestamp()
@@ -484,14 +484,23 @@ class Handler(BaseHTTPRequestHandler):
                         ok += 1
                     elif h.get("outcome") == "partial":
                         partial += 1
+                    elif h.get("error") == "auth":
+                        skipped += 1  # not logged in: benign, not a booking failure
                     else:
                         fail += 1
                 total = ok + partial + fail
                 return {"ok": ok, "partial": partial, "fail": fail,
+                        "skippedAuth": skipped,
                         "total": total,
                         "successRate": round(100.0 * ok / total, 1) if total else None}
             errors = {}
+            day_ago = time.time() - 86400
             for h in health:
+                try:
+                    if datetime.fromisoformat(h["at"]).timestamp() < day_ago:
+                        continue
+                except Exception:
+                    continue
                 if h.get("outcome") != "ok" and h.get("error"):
                     errors[h["error"]] = errors.get(h["error"], 0) + 1
             last_errors = sorted(errors.items(), key=lambda kv: -kv[1])[:5]
@@ -572,7 +581,7 @@ class Handler(BaseHTTPRequestHandler):
                     parse_send_at(h["at"]).timestamp() >= cut][-2000:]
                 hour_ago = time.time() - 3600
                 fails = sum(1 for h in data["bookingHealth"]
-                            if h["outcome"] == "fail"
+                            if h["outcome"] == "fail" and h.get("error") != "auth"
                             and parse_send_at(h["at"]).timestamp() >= hour_ago)
                 if (fails >= 3 and time.time() - float(
                         data.get("lastAdminAlertAt", 0) or 0) >= 3600):
