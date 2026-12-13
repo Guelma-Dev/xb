@@ -12,6 +12,7 @@ import hmac
 import json
 import os
 import re
+import socket
 import sys
 import copy
 import threading
@@ -77,12 +78,28 @@ class DbUnavailable(Exception):
     pass
 
 
-def _db():
+_ipv4_cache = {"host": None, "addr": None, "at": 0.0}
+
+
+def _connect(timeout=10):
+    """Connect forcing IPv4. Neon hostnames also resolve to IPv6, and
+    Render's network has no IPv6 route: libpq then hangs/fails with
+    'Network is unreachable' (2026-12-13 stats outage). hostaddr pins
+    the IPv4 address while host= in the URL keeps TLS SNI/cert checks."""
     import psycopg
-    # Neon free compute auto-suspends when idle; the first connection wakes
-    # it and can be slow, so allow a generous connect timeout.
-    return psycopg.connect(DATABASE_URL, connect_timeout=10,
+    host = urllib.parse.urlparse(DATABASE_URL).hostname
+    now = time.time()
+    if _ipv4_cache["host"] != host or now - _ipv4_cache["at"] > 300:
+        infos = socket.getaddrinfo(host, 5432, socket.AF_INET,
+                                   socket.SOCK_STREAM)
+        _ipv4_cache.update(host=host, addr=infos[0][4][0], at=now)
+    return psycopg.connect(DATABASE_URL, connect_timeout=timeout,
+                           hostaddr=_ipv4_cache["addr"],
                            options="-c statement_timeout=8000")
+
+
+def _db():
+    return _connect(10)
 
 
 def _db_init(cur):
@@ -114,6 +131,7 @@ def _db_retry(work):
             raise
         except Exception as exc:
             last = exc
+            _ipv4_cache["at"] = 0.0
             print("db attempt failed:", type(exc).__name__,
                   re.sub(r"postgres(ql)?://\S+", "[db]", str(exc))[:200],
                   file=sys.stderr, flush=True)
@@ -198,9 +216,7 @@ def db_probe():
         _db_status.update(ok=False, at=time.time())
         return False
     try:
-        import psycopg
-        with psycopg.connect(DATABASE_URL, connect_timeout=8) as conn, \
-                conn.cursor() as cur:
+        with _connect(8) as conn, conn.cursor() as cur:
             cur.execute("SELECT 1")
             cur.fetchone()
         _db_status.update(ok=True, at=time.time(), error=None)
