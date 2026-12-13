@@ -12,6 +12,8 @@ import hmac
 import json
 import os
 import re
+import sys
+import copy
 import threading
 import time
 import urllib.parse
@@ -79,7 +81,8 @@ def _db():
     import psycopg
     # Neon free compute auto-suspends when idle; the first connection wakes
     # it and can be slow, so allow a generous connect timeout.
-    return psycopg.connect(DATABASE_URL, connect_timeout=20)
+    return psycopg.connect(DATABASE_URL, connect_timeout=10,
+                           options="-c statement_timeout=8000")
 
 
 def _db_init(cur):
@@ -98,7 +101,7 @@ def _db_retry(work):
     would wipe every install/announcement (the 2026-12-13 stats reset).
     """
     last = None
-    for attempt, delay in enumerate((0, 1, 2, 4)):
+    for attempt, delay in enumerate((0, 1)):
         if delay:
             time.sleep(delay)
         try:
@@ -111,7 +114,31 @@ def _db_retry(work):
             raise
         except Exception as exc:
             last = exc
+            print("db attempt failed:", type(exc).__name__,
+                  re.sub(r"postgres(ql)?://\S+", "[db]", str(exc))[:200],
+                  file=sys.stderr, flush=True)
     raise DbUnavailable(type(last).__name__ if last else "unknown")
+
+
+_cache = {"data": None, "at": 0.0}
+
+
+def _cache_put(data):
+    _cache["data"] = copy.deepcopy(data)
+    _cache["at"] = time.time()
+
+
+def load_cached(max_age=20):
+    """Read-only path: serve fresh-enough cache, refresh when stale, and
+    serve stale data rather than hang/fail when Neon is unreachable."""
+    if _cache["data"] is not None and time.time() - _cache["at"] < max_age:
+        return copy.deepcopy(_cache["data"])
+    try:
+        return load()
+    except DbUnavailable:
+        if _cache["data"] is not None:
+            return copy.deepcopy(_cache["data"])
+        raise
 
 
 def load():
@@ -120,7 +147,9 @@ def load():
             cur.execute("SELECT data FROM kv WHERE id=1")
             row = cur.fetchone()
             return ensure(row[0]) if row else ensure({})
-        return _db_retry(work)
+        data = _db_retry(work)
+        _cache_put(data)
+        return data
     try:
         with open(DATA_FILE, encoding="utf-8") as fh:
             return ensure(json.load(fh))
@@ -149,6 +178,7 @@ def save(data):
                 "ON CONFLICT (id) DO UPDATE SET data=EXCLUDED.data",
                 (json.dumps(data, ensure_ascii=False),))
         _db_retry(work)
+        _cache_put(data)
         return
     tmp = DATA_FILE + ".tmp"
     with open(tmp, "w", encoding="utf-8") as fh:
@@ -156,7 +186,7 @@ def save(data):
     os.replace(tmp, DATA_FILE)
 
 
-_db_status = {"ok": None, "at": 0.0}
+_db_status = {"ok": None, "at": 0.0, "error": None}
 
 
 def db_probe():
@@ -169,14 +199,17 @@ def db_probe():
         return False
     try:
         import psycopg
-        with psycopg.connect(DATABASE_URL, connect_timeout=10) as conn, \
+        with psycopg.connect(DATABASE_URL, connect_timeout=8) as conn, \
                 conn.cursor() as cur:
             cur.execute("SELECT 1")
             cur.fetchone()
-        _db_status.update(ok=True, at=time.time())
+        _db_status.update(ok=True, at=time.time(), error=None)
         return True
-    except Exception:
-        _db_status.update(ok=False, at=time.time())
+    except Exception as exc:
+        err = type(exc).__name__ + ": " + re.sub(
+            r"postgres(ql)?://\S+", "[db]", str(exc))[:200]
+        _db_status.update(ok=False, at=time.time(), error=err)
+        print("db probe failed:", err, file=sys.stderr, flush=True)
         return False
 
 
@@ -237,7 +270,9 @@ def process_due():
     request and by a background loop. Render free tier sleeps when idle:
     the loop pauses then, and overdue items fire on the next request/wake."""
     due = []
-    with _lock:
+    if not _lock.acquire(blocking=False):
+        return
+    try:
         data = load()
         changed = False
         for item in data["announcements"]:
@@ -250,13 +285,15 @@ def process_due():
                     changed = True
         if changed:
             save(data)
+    finally:
+        _lock.release()
     for item in due:
         send_fcm(item["title"], item["body"], item.get("id"))
 
 
 def _scheduler_loop():
     while True:
-        time.sleep(30)
+        time.sleep(45)
         try:
             db_probe()
         except Exception:
@@ -345,33 +382,29 @@ class Handler(BaseHTTPRequestHandler):
 
     def _do_get(self):
         path = urllib.parse.urlparse(self.path).path
-        if path not in ("/", "/health"):
-            try:
-                process_due()
-            except Exception:
-                pass
         if path in ("/", "/health"):
             return self.reply(200, {"ok": True, "service": "university-meals",
                                     "fcm": bool(os.environ.get(
                                         "FIREBASE_SERVICE_ACCOUNT_JSON")),
                                     "db": bool(DATABASE_URL),
-                                    "dbOk": _db_status["ok"]})
+                                    "dbOk": _db_status["ok"],
+                                    "dbError": _db_status.get("error")})
         if path == "/announcements":
-            with _lock:
-                items = [a for a in load()["announcements"]
+            if True:
+                items = [a for a in load_cached()["announcements"]
                          if a.get("status") != "scheduled"][-20:][::-1]
             return self.reply(200, {"announcements": items})
         if path == "/admin/announcements":
             if not self.admin_ok():
                 return self.reply(401, {"error": "unauthorized"})
-            with _lock:
-                items = load()["announcements"][::-1]
+            if True:
+                items = load_cached()["announcements"][::-1]
             return self.reply(200, {"announcements": items})
         if path == "/banner":
             wilaya = urllib.parse.parse_qs(
                 urllib.parse.urlparse(self.path).query).get("wilaya", [""])[0]
-            with _lock:
-                b = load().get("banner") or {}
+            if True:
+                b = load_cached().get("banner") or {}
             target = str(b.get("wilaya", "") or "")
             show = bool(b.get("on") and b.get("text")
                         and (not target or target == str(wilaya)))
@@ -381,14 +414,13 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/admin/banner":
             if not self.admin_ok():
                 return self.reply(401, {"error": "unauthorized"})
-            with _lock:
-                b = load().get("banner") or {}
+            if True:
+                b = load_cached().get("banner") or {}
             return self.reply(200, {"banner": b})
         if path == "/stats":
             if not self.admin_ok():
                 return self.reply(401, {"error": "unauthorized"})
-            with _lock:
-                data = load()
+            data = load_cached()
             installs = data["installs"].values()
             today = now_iso()[:10]
             week_ago = time.time() - 7 * 86400
@@ -447,10 +479,6 @@ class Handler(BaseHTTPRequestHandler):
         return self.reply(404, {"error": "not_found"})
 
     def _do_post(self):
-        try:
-            process_due()
-        except Exception:
-            pass
         path = urllib.parse.urlparse(self.path).path
         body = self.read_json()
         if path in ("/register", "/ping"):
