@@ -241,6 +241,14 @@ class Handler(BaseHTTPRequestHandler):
                     inst["wilaya"] = str(body["wilaya"])[:10]
                 save(data)
             return self.reply(200, {"ok": True})
+        if path == "/admin/delete-install":
+            if not self.admin_ok():
+                return self.reply(401, {"error": "unauthorized"})
+            with _lock:
+                data = load()
+                existed = data["installs"].pop(str(body.get("installId", "")), None)
+                save(data)
+            return self.reply(200, {"ok": True, "deleted": bool(existed)})
         if path == "/announce":
             if not self.admin_ok():
                 return self.reply(401, {"error": "unauthorized"})
