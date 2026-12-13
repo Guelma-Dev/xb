@@ -26,6 +26,31 @@ ADMIN_TOPIC = "admin-alerts"
 _lock = threading.Lock()
 INSTALL_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
 
+WILAYA_NAMES = {
+    "1": "أدرار", "2": "الشلف", "3": "الأغواط", "4": "أم البواقي",
+    "5": "باتنة", "6": "بجاية", "7": "بسكرة", "8": "بشار",
+    "9": "البليدة", "10": "البويرة", "11": "تمنراست", "12": "تبسة",
+    "13": "تلمسان", "14": "تيارت", "15": "تيزي وزو", "16": "الجزائر",
+    "17": "الجلفة", "18": "جيجل", "19": "سطيف", "20": "سعيدة",
+    "21": "سكيكدة", "22": "سيدي بلعباس", "23": "عنابة", "24": "قالمة",
+    "25": "قسنطينة", "26": "المدية", "27": "مستغانم", "28": "المسيلة",
+    "29": "معسكر", "30": "ورقلة", "31": "وهران", "32": "البيض",
+    "33": "إليزي", "34": "برج بوعريريج", "35": "بومرداس", "36": "الطارف",
+    "37": "تندوف", "38": "تيسمسيلت", "39": "الوادي", "40": "خنشلة",
+    "41": "سوق أهراس", "42": "تيبازة", "43": "ميلة", "44": "عين الدفلى",
+    "45": "النعامة", "46": "عين تموشنت", "47": "غرداية", "48": "غليزان",
+    "49": "تيميمون", "50": "برج باجي مختار", "51": "أولاد جلال", "52": "بني عباس",
+    "53": "عين صالح", "54": "عين قزام", "55": "تقرت", "56": "جانت",
+    "57": "المغير", "58": "المنيعة",
+}
+
+
+def wilaya_label(code):
+    code = str(code or "").strip()
+    if code in WILAYA_NAMES:
+        return code + " " + WILAYA_NAMES[code]
+    return "غير معروفة بعد"
+
 
 def now_iso():
     return datetime.now(timezone.utc).isoformat()
@@ -46,9 +71,15 @@ DATABASE_URL = os.environ.get("DATABASE_URL", "")
 _db_ready = False
 
 
+class DbUnavailable(Exception):
+    pass
+
+
 def _db():
     import psycopg
-    return psycopg.connect(DATABASE_URL, connect_timeout=10)
+    # Neon free compute auto-suspends when idle; the first connection wakes
+    # it and can be slow, so allow a generous connect timeout.
+    return psycopg.connect(DATABASE_URL, connect_timeout=20)
 
 
 def _db_init(cur):
@@ -59,19 +90,37 @@ def _db_init(cur):
         _db_ready = True
 
 
-def load():
-    if DATABASE_URL:
+def _db_retry(work):
+    """Run work(cur) in one transaction, retrying transient DB failures.
+
+    Raises DbUnavailable after all attempts. NEVER falls back to an empty
+    state: a failed load that returns {} followed by a successful save
+    would wipe every install/announcement (the 2026-12-13 stats reset).
+    """
+    last = None
+    for attempt, delay in enumerate((0, 1, 2, 4)):
+        if delay:
+            time.sleep(delay)
         try:
             with _db() as conn, conn.cursor() as cur:
                 _db_init(cur)
-                cur.execute("SELECT data FROM kv WHERE id=1")
-                row = cur.fetchone()
+                result = work(cur)
                 conn.commit()
-                if row:
-                    return ensure(row[0])
-                return ensure({})
-        except Exception:
-            pass  # fall through to file fallback
+                return result
+        except DbUnavailable:
+            raise
+        except Exception as exc:
+            last = exc
+    raise DbUnavailable(type(last).__name__ if last else "unknown")
+
+
+def load():
+    if DATABASE_URL:
+        def work(cur):
+            cur.execute("SELECT data FROM kv WHERE id=1")
+            row = cur.fetchone()
+            return ensure(row[0]) if row else ensure({})
+        return _db_retry(work)
     try:
         with open(DATA_FILE, encoding="utf-8") as fh:
             return ensure(json.load(fh))
@@ -79,23 +128,43 @@ def load():
         return ensure({})
 
 
+def _record_count(data):
+    return len(data.get("installs", {})) + len(data.get("announcements", []))
+
+
 def save(data):
     if DATABASE_URL:
-        try:
-            with _db() as conn, conn.cursor() as cur:
-                _db_init(cur)
-                cur.execute(
-                    "INSERT INTO kv (id, data) VALUES (1, %s::jsonb) "
-                    "ON CONFLICT (id) DO UPDATE SET data=EXCLUDED.data",
-                    (json.dumps(data, ensure_ascii=False),))
-                conn.commit()
-                return
-        except Exception:
-            pass  # fall through to file fallback
+        def work(cur):
+            # Catastrophic-shrink guard: no legitimate path drops installs+
+            # announcements from >=3 to <=1 in one save (deletes remove one
+            # at a time). Refuse rather than wipe.
+            cur.execute("SELECT data FROM kv WHERE id=1 FOR UPDATE")
+            row = cur.fetchone()
+            if row:
+                old = ensure(row[0])
+                if _record_count(old) >= 3 and _record_count(data) <= 1:
+                    raise DbUnavailable("shrink_guard")
+            cur.execute(
+                "INSERT INTO kv (id, data) VALUES (1, %s::jsonb) "
+                "ON CONFLICT (id) DO UPDATE SET data=EXCLUDED.data",
+                (json.dumps(data, ensure_ascii=False),))
+        _db_retry(work)
+        return
     tmp = DATA_FILE + ".tmp"
     with open(tmp, "w", encoding="utf-8") as fh:
         json.dump(data, fh, ensure_ascii=False)
     os.replace(tmp, DATA_FILE)
+
+
+def db_probe():
+    """True/False real connectivity (health endpoint), False if unconfigured."""
+    if not DATABASE_URL:
+        return False
+    try:
+        _db_retry(lambda cur: cur.execute("SELECT 1"))
+        return True
+    except Exception:
+        return False
 
 
 # ---- FCM HTTP v1 via service account (optional) ----
@@ -240,6 +309,22 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         try:
+            self._do_get()
+        except DbUnavailable:
+            self.reply(503, {"error": "db_unavailable"})
+        except Exception:
+            self.reply(500, {"error": "internal"})
+
+    def do_POST(self):
+        try:
+            self._do_post()
+        except DbUnavailable:
+            self.reply(503, {"error": "db_unavailable"})
+        except Exception:
+            self.reply(500, {"error": "internal"})
+
+    def _do_get(self):
+        try:
             process_due()
         except Exception:
             pass
@@ -248,7 +333,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, {"ok": True, "service": "university-meals",
                                     "fcm": bool(os.environ.get(
                                         "FIREBASE_SERVICE_ACCOUNT_JSON")),
-                                    "db": bool(DATABASE_URL)})
+                                    "db": db_probe()})
         if path == "/announcements":
             with _lock:
                 items = [a for a in load()["announcements"]
@@ -289,7 +374,7 @@ class Handler(BaseHTTPRequestHandler):
             active_today = active_week = 0
             for inst in installs:
                 versions[inst.get("version", "?")] = versions.get(inst.get("version", "?"), 0) + 1
-                w = str(inst.get("wilaya", "?"))
+                w = wilaya_label(inst.get("wilaya", ""))
                 wilayas[w] = wilayas.get(w, 0) + 1
                 if inst.get("lastSeen", "")[:10] == today:
                     active_today += 1
@@ -339,7 +424,7 @@ class Handler(BaseHTTPRequestHandler):
             })
         return self.reply(404, {"error": "not_found"})
 
-    def do_POST(self):
+    def _do_post(self):
         try:
             process_due()
         except Exception:
