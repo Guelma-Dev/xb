@@ -22,12 +22,24 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 DATA_FILE = os.environ.get("DATA_FILE", "data.json")
 ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "")
 FCM_TOPIC = "announcements"
+ADMIN_TOPIC = "admin-alerts"
 _lock = threading.Lock()
 INSTALL_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
 
 
 def now_iso():
     return datetime.now(timezone.utc).isoformat()
+
+
+def ensure(data):
+    if not isinstance(data, dict):
+        data = {}
+    data.setdefault("installs", {})
+    data.setdefault("announcements", [])
+    data.setdefault("bookingHealth", [])
+    data.setdefault("banner", {"on": False, "text": "", "wilaya": "", "id": 0})
+    data.setdefault("lastAdminAlertAt", 0)
+    return data
 
 
 DATABASE_URL = os.environ.get("DATABASE_URL", "")
@@ -56,15 +68,15 @@ def load():
                 row = cur.fetchone()
                 conn.commit()
                 if row:
-                    return row[0]
-                return {"installs": {}, "announcements": []}
+                    return ensure(row[0])
+                return ensure({})
         except Exception:
             pass  # fall through to file fallback
     try:
         with open(DATA_FILE, encoding="utf-8") as fh:
-            return json.load(fh)
+            return ensure(json.load(fh))
     except Exception:
-        return {"installs": {}, "announcements": []}
+        return ensure({})
 
 
 def save(data):
@@ -169,7 +181,7 @@ def _scheduler_loop():
             pass
 
 
-def send_fcm(title, body_text, ann_id=None):
+def send_fcm(title, body_text, ann_id=None, topic=None, typ="announcement"):
     """Returns (sent: bool, detail: str). Missing service account = graceful."""
     raw = os.environ.get("FIREBASE_SERVICE_ACCOUNT_JSON", "").strip()
     if not raw:
@@ -178,9 +190,9 @@ def send_fcm(title, body_text, ann_id=None):
         sa = json.loads(raw)
         token = fcm_access_token(sa)
         payload = json.dumps({"message": {
-            "topic": FCM_TOPIC,
+            "topic": topic or FCM_TOPIC,
             "notification": {"title": title, "body": body_text},
-            "data": {"type": "announcement", "title": title, "body": body_text,
+            "data": {"type": typ, "title": title, "body": body_text,
                          "id": ("srv-%s" % ann_id) if ann_id else ""},
             "android": {"priority": "high"},
         }}).encode()
@@ -248,6 +260,23 @@ class Handler(BaseHTTPRequestHandler):
             with _lock:
                 items = load()["announcements"][::-1]
             return self.reply(200, {"announcements": items})
+        if path == "/banner":
+            wilaya = urllib.parse.parse_qs(
+                urllib.parse.urlparse(self.path).query).get("wilaya", [""])[0]
+            with _lock:
+                b = load().get("banner") or {}
+            target = str(b.get("wilaya", "") or "")
+            show = bool(b.get("on") and b.get("text")
+                        and (not target or target == str(wilaya)))
+            return self.reply(200, {"banner": b if show else
+                                    {"on": False, "text": "", "wilaya": target,
+                                     "id": b.get("id", 0)}})
+        if path == "/admin/banner":
+            if not self.admin_ok():
+                return self.reply(401, {"error": "unauthorized"})
+            with _lock:
+                b = load().get("banner") or {}
+            return self.reply(200, {"banner": b})
         if path == "/stats":
             if not self.admin_ok():
                 return self.reply(401, {"error": "unauthorized"})
@@ -270,7 +299,37 @@ class Handler(BaseHTTPRequestHandler):
                         active_week += 1
                 except Exception:
                     pass
+            health = data.get("bookingHealth", [])
+            def hsum(days):
+                cut = time.time() - days * 86400
+                ok = partial = fail = 0
+                for h in health:
+                    try:
+                        ts = datetime.fromisoformat(h["at"]).timestamp()
+                    except Exception:
+                        continue
+                    if ts < cut:
+                        continue
+                    if h.get("outcome") == "ok":
+                        ok += 1
+                    elif h.get("outcome") == "partial":
+                        partial += 1
+                    else:
+                        fail += 1
+                total = ok + partial + fail
+                return {"ok": ok, "partial": partial, "fail": fail,
+                        "total": total,
+                        "successRate": round(100.0 * ok / total, 1) if total else None}
+            errors = {}
+            for h in health:
+                if h.get("outcome") != "ok" and h.get("error"):
+                    errors[h["error"]] = errors.get(h["error"], 0) + 1
+            last_errors = sorted(errors.items(), key=lambda kv: -kv[1])[:5]
             return self.reply(200, {
+                "bookingHealth": {"today": hsum(1), "week": hsum(7),
+                                  "lastErrors": [{"error": k, "count": v}
+                                                 for k, v in last_errors]},
+                "banner": data.get("banner"),
                 "totalInstalls": len(data["installs"]),
                 "activeToday": active_today,
                 "activeWeek": active_week,
@@ -325,6 +384,53 @@ class Handler(BaseHTTPRequestHandler):
                 save(data)
             return self.reply(200, {"ok": True,
                                     "deleted": len(data["announcements"]) < before})
+        if path == "/booking-report":
+            outcome = str(body.get("outcome", ""))
+            if outcome not in ("ok", "partial", "fail"):
+                return self.reply(400, {"error": "bad_outcome"})
+            error = re.sub(r"[^a-z_]", "", str(body.get("error", ""))[:40])
+            alert = None
+            with _lock:
+                data = load()
+                data["bookingHealth"].append({
+                    "at": now_iso(), "outcome": outcome,
+                    "booked": max(0, min(99, int(body.get("booked", 0) or 0))),
+                    "gaps": max(0, min(99, int(body.get("gaps", 0) or 0))),
+                    "error": error,
+                    "wilaya": str(body.get("wilaya", ""))[:10],
+                    "version": str(body.get("version", ""))[:20]})
+                cut = time.time() - 30 * 86400
+                data["bookingHealth"] = [
+                    h for h in data["bookingHealth"]
+                    if parse_send_at(h.get("at")) and
+                    parse_send_at(h["at"]).timestamp() >= cut][-2000:]
+                hour_ago = time.time() - 3600
+                fails = sum(1 for h in data["bookingHealth"]
+                            if h["outcome"] == "fail"
+                            and parse_send_at(h["at"]).timestamp() >= hour_ago)
+                if (fails >= 3 and time.time() - float(
+                        data.get("lastAdminAlertAt", 0) or 0) >= 3600):
+                    data["lastAdminAlertAt"] = time.time()
+                    alert = fails
+                save(data)
+            if alert:
+                send_fcm("تنبيه فشل الحجز",
+                         f"فشل الحجز {alert} مرات في آخر ساعة. تحقق من صحة الحجز.",
+                         None, ADMIN_TOPIC, "admin_alert")
+            return self.reply(200, {"ok": True})
+        if path == "/admin/banner":
+            if not self.admin_ok():
+                return self.reply(401, {"error": "unauthorized"})
+            text = str(body.get("text", "")).strip()[:300]
+            on = bool(body.get("on")) and bool(text)
+            with _lock:
+                data = load()
+                data["banner"] = {"on": on, "text": text,
+                                  "wilaya": str(body.get("wilaya", ""))[:10],
+                                  "id": int(time.time() * 1000)}
+                save(data)
+                b = data["banner"]
+            return self.reply(200, {"ok": True, "banner": b})
         if path == "/announce":
             if not self.admin_ok():
                 return self.reply(401, {"error": "unauthorized"})
