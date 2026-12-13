@@ -95,7 +95,7 @@ def _connect(timeout=10):
         _ipv4_cache.update(host=host, addr=infos[0][4][0], at=now)
     # hostaddr breaks Neon's SNI endpoint routing, so pass the endpoint
     # id explicitly (first hostname label, minus the -pooler suffix).
-    endpoint = host.split(".")[0].replace("-pooler", "")
+    endpoint = host.split(".")[0]
     return psycopg.connect(
         DATABASE_URL, connect_timeout=timeout,
         hostaddr=_ipv4_cache["addr"],
