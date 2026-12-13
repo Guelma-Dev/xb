@@ -88,6 +88,8 @@ def _connect(timeout=10):
     the IPv4 address while host= in the URL keeps TLS SNI/cert checks."""
     import psycopg
     host = urllib.parse.urlparse(DATABASE_URL).hostname
+    if not host or "neon.tech" not in host:
+        return psycopg.connect(DATABASE_URL, connect_timeout=timeout)
     # Use the direct (non-pooler) endpoint host: with hostaddr pinning,
     # the pooler SNI/endpoint routing rejects auth. Single instance
     # does not need PgBouncer pooling.
