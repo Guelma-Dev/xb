@@ -122,7 +122,54 @@ def fcm_access_token(sa):
     return _fcm_token["value"]
 
 
-def send_fcm(title, body_text):
+def parse_send_at(value):
+    """Accept epoch ms/s or ISO string; return aware datetime or None."""
+    if value is None or value == "":
+        return None
+    try:
+        if isinstance(value, (int, float)) or str(value).strip().isdigit():
+            ts = float(value)
+            if ts > 1e11:
+                ts /= 1000.0
+            return datetime.fromtimestamp(ts, timezone.utc)
+        dt = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+    except Exception:
+        return None
+
+
+def process_due():
+    """Send scheduled announcements whose time came. Called on every
+    request and by a background loop. Render free tier sleeps when idle:
+    the loop pauses then, and overdue items fire on the next request/wake."""
+    due = []
+    with _lock:
+        data = load()
+        changed = False
+        for item in data["announcements"]:
+            if item.get("status") == "scheduled":
+                when = parse_send_at(item.get("sendAt"))
+                if when and when <= datetime.now(timezone.utc):
+                    item["status"] = "sent"
+                    item["at"] = now_iso()
+                    due.append(item)
+                    changed = True
+        if changed:
+            save(data)
+    for item in due:
+        send_fcm(item["title"], item["body"], item.get("id"))
+
+
+def _scheduler_loop():
+    while True:
+        time.sleep(30)
+        try:
+            process_due()
+        except Exception:
+            pass
+
+
+def send_fcm(title, body_text, ann_id=None):
     """Returns (sent: bool, detail: str). Missing service account = graceful."""
     raw = os.environ.get("FIREBASE_SERVICE_ACCOUNT_JSON", "").strip()
     if not raw:
@@ -133,7 +180,8 @@ def send_fcm(title, body_text):
         payload = json.dumps({"message": {
             "topic": FCM_TOPIC,
             "notification": {"title": title, "body": body_text},
-            "data": {"type": "announcement", "title": title, "body": body_text},
+            "data": {"type": "announcement", "title": title, "body": body_text,
+                         "id": ("srv-%s" % ann_id) if ann_id else ""},
             "android": {"priority": "high"},
         }}).encode()
         url = ("https://fcm.googleapis.com/v1/projects/"
@@ -179,6 +227,10 @@ class Handler(BaseHTTPRequestHandler):
         self.reply(204, {})
 
     def do_GET(self):
+        try:
+            process_due()
+        except Exception:
+            pass
         path = urllib.parse.urlparse(self.path).path
         if path in ("/", "/health"):
             return self.reply(200, {"ok": True, "service": "university-meals",
@@ -187,7 +239,14 @@ class Handler(BaseHTTPRequestHandler):
                                     "db": bool(DATABASE_URL)})
         if path == "/announcements":
             with _lock:
-                items = load()["announcements"][-20:][::-1]
+                items = [a for a in load()["announcements"]
+                         if a.get("status") != "scheduled"][-20:][::-1]
+            return self.reply(200, {"announcements": items})
+        if path == "/admin/announcements":
+            if not self.admin_ok():
+                return self.reply(401, {"error": "unauthorized"})
+            with _lock:
+                items = load()["announcements"][::-1]
             return self.reply(200, {"announcements": items})
         if path == "/stats":
             if not self.admin_ok():
@@ -222,6 +281,10 @@ class Handler(BaseHTTPRequestHandler):
         return self.reply(404, {"error": "not_found"})
 
     def do_POST(self):
+        try:
+            process_due()
+        except Exception:
+            pass
         path = urllib.parse.urlparse(self.path).path
         body = self.read_json()
         if path in ("/register", "/ping"):
@@ -249,6 +312,19 @@ class Handler(BaseHTTPRequestHandler):
                 existed = data["installs"].pop(str(body.get("installId", "")), None)
                 save(data)
             return self.reply(200, {"ok": True, "deleted": bool(existed)})
+        if path == "/admin/delete-announcement":
+            if not self.admin_ok():
+                return self.reply(401, {"error": "unauthorized"})
+            target = str(body.get("id", ""))
+            with _lock:
+                data = load()
+                before = len(data["announcements"])
+                data["announcements"] = [
+                    a for a in data["announcements"]
+                    if str(a.get("id")) != target]
+                save(data)
+            return self.reply(200, {"ok": True,
+                                    "deleted": len(data["announcements"]) < before})
         if path == "/announce":
             if not self.admin_ok():
                 return self.reply(401, {"error": "unauthorized"})
@@ -256,19 +332,29 @@ class Handler(BaseHTTPRequestHandler):
             text = str(body.get("body", "")).strip()[:1000]
             if not title or not text:
                 return self.reply(400, {"error": "title_and_body_required"})
+            when = parse_send_at(body.get("sendAt"))
+            scheduled = bool(when and when > datetime.now(timezone.utc))
             item = {"id": int(time.time() * 1000), "title": title,
-                    "body": text, "at": now_iso()}
+                    "body": text, "at": now_iso(),
+                    "status": "scheduled" if scheduled else "sent"}
+            if scheduled:
+                item["sendAt"] = when.isoformat()
             with _lock:
                 data = load()
                 data["announcements"].append(item)
                 data["announcements"] = data["announcements"][-50:]
                 save(data)
-            sent, detail = send_fcm(title, text)
+            if scheduled:
+                return self.reply(200, {"ok": True, "scheduled": True,
+                                        "fcmSent": False, "detail": "scheduled",
+                                        "announcement": item})
+            sent, detail = send_fcm(title, text, item["id"])
             return self.reply(200, {"ok": True, "fcmSent": sent, "detail": detail,
                                     "announcement": item})
         return self.reply(404, {"error": "not_found"})
 
 
 if __name__ == "__main__":
+    threading.Thread(target=_scheduler_loop, daemon=True).start()
     port = int(os.environ.get("PORT", "10000"))
     ThreadingHTTPServer(("0.0.0.0", port), Handler).serve_forever()
