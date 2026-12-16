@@ -1,9 +1,9 @@
 {
-  "versionCode": 42,
-  "versionName": "2.6.9",
+  "versionCode": 43,
+  "versionName": "2.6.10",
   "apkUrl": "https://guelma-dev.github.io/xb/university-meals.apk",
-  "size": 734623,
-  "sha256": "7dd63ae806682dff4b8dffdaa37d092f305c989478aa9110d87f1190472d03f1",
-  "mandatory": true,
-  "notes": "إصلاح منطق إلغاء الحجز وبعض التحسينات"
+  "size": 738719,
+  "sha256": "ed668ffcf18fbc3609a5cc084d41ff0c1d30ffa392ba319252420bc74b3879f9",
+  "mandatory": false,
+  "notes": "تحديث لإصلاح بعض المشاكل"
 }
