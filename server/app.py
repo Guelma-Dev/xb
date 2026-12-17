@@ -1,6 +1,34 @@
 #!/usr/bin/env python3
 """University Meals backend: anonymous install stats + announcements + FCM push
-+ student support inbox (element 10, 2.7.0).
++ student support inbox (element 10, 2.7.0) with two-way replies
+(element 13, 2.7.2), hardened against impersonation/flooding
+(element 15, 2.7.2): attached identity is free text and is always
+labelled unverified in the admin inbox, the inbox is paginated with
+an explicit byte budget (never a silently truncated reply), bulk
+read/delete clears a flood in one action, and the student/admin
+HTTP reply goes out before any FCM push so a slow push can never
+look like a failed send. Limits/auth reworked (element 18, 2.7.2):
+residence/CGNAT-sized per-IP ceilings, the global new-install figure
+alerts instead of blocking, the install cap evicts LRU instead of
+refusing newcomers, and admin auth has no lockout — the correct
+password always works, wrong ones get a fixed globally-spaced delay
+recorded in a persistent global counter. Element 20 (2.7.2) egress/
+consistency hardening: the scheduler sleeps until the next due item
+(tiny scalar projection, at most one check per 15 min, so Neon can
+suspend), public reads project only the section they need, a known
+unchanged ping is answered from cache and a changed one is a partial
+JSONB update instead of a full-blob read/write, caches are versioned
+serialized snapshots that never regress or show uncommitted state,
+_db_retry retries only transient DB failures (programming errors
+surface as 500, never a masked 503) and mutators are side-effect
+free so an ambiguous commit cannot double-count or swallow an alert,
+expired installs are pruned daily (not only at the cap), an immediate
+announcement is published with a pending push that retries until FCM
+accepts it, scheduled items are claimed one at a time, every admin
+alert claim is released if its push ultimately fails, /health leaks
+nothing, sockets/threads/DB waits are bounded, FCM never blocks an
+HTTP reply, and a missing DATABASE_URL is a loud 503 unless file
+storage was explicitly allowed for local dev.
 
 Privacy: stats store only a random anonymous installId, app version, wilaya
 code, residence name and timestamps — never a name, matricule or password.
@@ -8,9 +36,18 @@ The one exception is a support message the student sends on purpose: its
 text, plus name/matricule ONLY if the student explicitly chose to attach
 them (anonymous is the client default); no installId is accepted or stored
 with it, so an anonymous message cannot be linked to an install record.
+Replies (element 13) ride on a random per-conversation secret the app
+generates and keeps on the phone: only its SHA-256 hash is stored here,
+the hash is never returned to the admin inbox, and whoever presents the
+secret (POST body, never a URL) reads that conversation's replies — so an
+anonymous student receives the developer's reply without any identity or
+install link. The reply push is a generic FCM message to a topic named
+after the hash; no reply text or identity travels through FCM.
 Storage: Postgres (DATABASE_URL) single-row JSONB, so stats/announcements
-survive redeploys/restarts. Falls back to a local JSON file when no
-DATABASE_URL is set (local dev).
+survive redeploys/restarts. A local JSON file is used ONLY when
+ALLOW_FILE_STORAGE=1 is set explicitly (local dev/tests); without
+DATABASE_URL and without that opt-in the server refuses storage
+(503) instead of silently writing to an erasable ephemeral file.
 """
 import base64
 import hashlib
@@ -21,14 +58,13 @@ import os
 import re
 import socket
 import sys
-import copy
 import threading
 import time
 import urllib.parse
 import urllib.request
 import uuid
 from collections import deque
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 try:
@@ -37,6 +73,8 @@ except ImportError:  # non-POSIX local dev; Render/Linux has it
     fcntl = None
 
 DATA_FILE = os.environ.get("DATA_FILE", "data.json")
+ALLOW_FILE_STORAGE = os.environ.get(
+    "ALLOW_FILE_STORAGE", "").strip().lower() in ("1", "true", "yes")
 ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "")
 FCM_TOPIC = "announcements"
 ADMIN_TOPIC = "admin-alerts"
@@ -51,19 +89,37 @@ def _env_int(name, default):
         return default
 
 
-# ---- abuse guard tunables (element 7, 2.7.0) ----
-# Sized from the prototype in training/2026-12-17-server-load-ratelimit
-# (20/20) and today's reality (~39 installs, shared residence/university
-# NAT). Per-IP limits bite only on NEW installs and on anonymous reports;
-# a known install is never IP-limited. Shed stats writes reply
+def _env_float(name, default):
+    try:
+        return float(os.environ.get(name, "") or default)
+    except ValueError:
+        return default
+
+
+# ---- abuse guard tunables (element 7, 2.7.0; reworked element 18) ----
+# Element 18: a whole residence — or a carrier CGNAT pool — shares one
+# public IP, so per-IP limits sized for a household (30 new installs/h)
+# blocked the 31st real student, and the 300/h global breaker was a
+# one-attacker national kill switch for registration. Per-IP ceilings
+# are now sized for a residence/CGNAT pool and only stop a single
+# address minting at machine speed; the global hourly figure is an
+# ALERT threshold (admin push, cooldown-claimed in stored state), never
+# a rejection. The install cap evicts least-recently-seen records
+# instead of refusing newcomers, so fake installs kept alive by pinging
+# cannot poison the cap against real students (they churn out LRU-first;
+# stats stay approximate under attack, registration never wedges).
+# A known install is never IP-limited. Shed stats writes reply
 # 200 {"ok": true, "stored": false}: the app is fire-and-forget here
 # (2.6.x checks only the 2xx status) and booking never depends on this
 # server, so shedding must not trigger client retries.
 MAX_INSTALLS = _env_int("MAX_INSTALLS", 20000)
 EXPIRY_DAYS = _env_int("INSTALL_EXPIRY_DAYS", 90)
-GLOBAL_NEW_PER_HOUR = _env_int("GLOBAL_NEW_PER_HOUR", 300)
-IP_NEW_PER_HOUR = _env_int("IP_NEW_PER_HOUR", 30)
-IP_NEW_PER_DAY = _env_int("IP_NEW_PER_DAY", 200)
+GLOBAL_NEW_ALERT_PER_HOUR = _env_int(
+    "GLOBAL_NEW_ALERT_PER_HOUR", _env_int("GLOBAL_NEW_PER_HOUR", 300))
+GLOBAL_NEW_PER_HOUR = GLOBAL_NEW_ALERT_PER_HOUR  # legacy name; alert only
+NEW_INSTALL_ALERT_COOLDOWN_S = _env_int("NEW_INSTALL_ALERT_COOLDOWN_S", 3600)
+IP_NEW_PER_HOUR = _env_int("IP_NEW_PER_HOUR", 1000)
+IP_NEW_PER_DAY = _env_int("IP_NEW_PER_DAY", 5000)
 KNOWN_PING_BURST = _env_int("KNOWN_PING_BURST", 20)
 KNOWN_PING_REFILL_S = _env_int("KNOWN_PING_REFILL_S", 30)
 REPORTS_PER_INSTALL_HOUR = _env_int("REPORTS_PER_INSTALL_HOUR", 6)
@@ -71,12 +127,27 @@ REPORT_DEDUPE_S = _env_int("REPORT_DEDUPE_S", 600)
 ALERT_DISTINCT_FAILS = _env_int("ALERT_DISTINCT_FAILS", 3)
 ALERT_COOLDOWN_S = 3600
 ACTIVE_DAYS = 30           # identified reporter must have pinged within this
-ANON_REPORTS_PER_IP_HOUR = _env_int("ANON_REPORTS_PER_IP_HOUR", 600)
-PUBLIC_POST_PER_IP_MIN = _env_int("PUBLIC_POST_PER_IP_MIN", 300)
-PUBLIC_GET_PER_IP_MIN = _env_int("PUBLIC_GET_PER_IP_MIN", 600)
-ADMIN_MAX_FAILURES = _env_int("ADMIN_MAX_FAILURES", 10)
-ADMIN_FAILURE_WINDOW_S = _env_int("ADMIN_FAILURE_WINDOW_S", 600)
-ADMIN_LOCKOUT_S = _env_int("ADMIN_LOCKOUT_S", 600)
+ANON_REPORTS_PER_IP_HOUR = _env_int("ANON_REPORTS_PER_IP_HOUR", 3000)
+PUBLIC_POST_PER_IP_MIN = _env_int("PUBLIC_POST_PER_IP_MIN", 3000)
+PUBLIC_GET_PER_IP_MIN = _env_int("PUBLIC_GET_PER_IP_MIN", 6000)
+# Admin auth (element 18): NO lockout. The old 10-failures/10-min IP
+# lock refused even the correct password, so a stale saved password in
+# the owner's app — or a guessing CGNAT neighbour — imprisoned the
+# owner, while distributed guessing had no global ceiling at all and
+# the in-memory counter reset on every Render sleep. Now the correct
+# password is checked first and ALWAYS accepted; a wrong one is only
+# slowed: a fixed delay, with reply slots spaced globally (distributed
+# or concurrent guessing cannot exceed ~1 reply per delay interval
+# until the wait cap), recorded in a persistent global counter (own
+# kv row / sidecar file, survives sleep/restart) that alerts the admin
+# past a threshold. The wait is capped so attacker threads cannot pile
+# up unboundedly; the cap softens the rate bound under massive
+# parallelism, which is the accepted trade for never locking the owner.
+ADMIN_FAIL_DELAY_S = _env_float("ADMIN_FAIL_DELAY_S", 1.0)
+ADMIN_FAIL_MAX_WAIT_S = _env_float("ADMIN_FAIL_MAX_WAIT_S", 5.0)
+ADMIN_FAILURE_WINDOW_S = _env_int("ADMIN_FAILURE_WINDOW_S", 3600)
+ADMIN_GLOBAL_FAIL_ALERT = _env_int("ADMIN_GLOBAL_FAIL_ALERT", 20)
+ADMIN_FAIL_ALERT_COOLDOWN_S = _env_int("ADMIN_FAIL_ALERT_COOLDOWN_S", 3600)
 SCHEDULED_RETRY_BASE_S = 60
 SCHEDULED_RETRY_MAX_S = 3600
 SEND_CLAIM_STALE_S = 600   # a "sending" claim older than this is reclaimable
@@ -89,11 +160,51 @@ MAX_SEND_AT_AHEAD_S = 366 * 86400
 # survives restarts), the stored-message cap and the admin-alert cooldown
 # are what bound a flood. No installId is taken with a message, so there
 # is deliberately no per-install limit to bind identity to.
-SUPPORT_PER_IP_HOUR = _env_int("SUPPORT_PER_IP_HOUR", 30)
+SUPPORT_PER_IP_HOUR = _env_int("SUPPORT_PER_IP_HOUR", 300)
 SUPPORT_GLOBAL_PER_HOUR = _env_int("SUPPORT_GLOBAL_PER_HOUR", 100)
 SUPPORT_MAX_STORED = _env_int("SUPPORT_MAX_STORED", 500)
 SUPPORT_TEXT_MAX = 1000
 SUPPORT_ALERT_COOLDOWN_S = _env_int("SUPPORT_ALERT_COOLDOWN_S", 300)
+# ---- support hardening tunables (element 15, 2.7.2) ----
+# Admin inbox page: count cap AND encoded-byte budget, whichever hits
+# first; hasMore/nextOffset say so explicitly instead of the old
+# all-messages reply that the client silently truncated at 512 KB
+# (~250 long messages rendered as an empty inbox).
+SUPPORT_PAGE_DEFAULT = 50
+SUPPORT_PAGE_MAX = 100
+SUPPORT_PAGE_BYTES = _env_int("SUPPORT_PAGE_BYTES", 256 * 1024)
+# A claimed alert slot is only spent once FCM actually accepts the
+# push: failures retry, and after the last failure the claim is
+# released so the next message re-alerts instead of the cooldown
+# silently swallowing the only notification.
+SUPPORT_ALERT_RETRY_S = _env_int("SUPPORT_ALERT_RETRY_S", 60)
+SUPPORT_ALERT_RETRIES = _env_int("SUPPORT_ALERT_RETRIES", 2)
+# ---- support replies tunables (element 13, 2.7.2) ----
+# The conversation secret is a client-generated random id (UUID); only
+# its SHA-256 hash is stored. Fetching replies is a POST of the secrets
+# the phone holds (capped list), per-IP limited generously (shared NAT,
+# fetch on every app open) — a wrong secret simply matches nothing.
+SUPPORT_REPLY_MAX = 1000
+SUPPORT_MAX_REPLIES = _env_int("SUPPORT_MAX_REPLIES", 50)
+SUPPORT_FETCH_PER_IP_HOUR = _env_int("SUPPORT_FETCH_PER_IP_HOUR", 3000)
+SUPPORT_MAX_THREADS_FETCH = 50
+THREAD_SECRET_RE = re.compile(r"^[A-Za-z0-9_-]{32,64}$")
+# ---- element 20 tunables ----
+FCM_TIMEOUT_S = _env_float("FCM_TIMEOUT_S", 8)
+ALERT_RETRY_S = _env_int("ALERT_RETRY_S", 60)
+ALERT_RETRIES = _env_int("ALERT_RETRIES", 2)
+SCHEDULER_MAX_SLEEP_S = _env_int("SCHEDULER_MAX_SLEEP_S", 900)
+MAINTENANCE_INTERVAL_S = _env_int("MAINTENANCE_INTERVAL_S", 86400)
+PUBLIC_SECTION_CACHE_S = _env_int("PUBLIC_SECTION_CACHE_S", 20)
+ADMIN_SECTION_CACHE_S = _env_int("ADMIN_SECTION_CACHE_S", 5)
+STATS_CACHE_S = _env_int("STATS_CACHE_S", 60)
+PING_SKIP_MAX_AGE_S = _env_int("PING_SKIP_MAX_AGE_S", 6 * 3600)
+INSTALL_CACHE_TTL_S = _env_int("INSTALL_CACHE_TTL_S", 1200)
+HTTP_TIMEOUT_S = _env_float("HTTP_TIMEOUT_S", 15)
+MAX_HANDLER_THREADS = _env_int("MAX_HANDLER_THREADS", 64)
+DB_CONNECT_TIMEOUT_S = _env_int("DB_CONNECT_TIMEOUT_S", 5)
+DB_STATEMENT_TIMEOUT_MS = _env_int("DB_STATEMENT_TIMEOUT_MS", 5000)
+DB_LOCK_TIMEOUT_MS = _env_int("DB_LOCK_TIMEOUT_MS", 5000)
 
 WILAYA_NAMES = {
     "1": "أدرار", "2": "الشلف", "3": "الأغواط", "4": "أم البواقي",
@@ -121,6 +232,23 @@ def wilaya_label(code):
     return "غير معروفة بعد"
 
 
+# Element 26: «نشطون اليوم» is the Algerian calendar day (UTC+1,
+# no DST), not the UTC date the server clock happens to show —
+# an install seen at 00:30 in Algiers is today, not yesterday.
+ALGIERS = timezone(timedelta(hours=1))
+
+
+def _algiers_date(iso):
+    """Calendar date in Algiers of an ISO timestamp, or None."""
+    try:
+        dt = datetime.fromisoformat(str(iso))
+    except Exception:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(ALGIERS).date()
+
+
 def now_iso():
     return datetime.now(timezone.utc).isoformat()
 
@@ -133,41 +261,105 @@ def ensure(data):
     data.setdefault("bookingHealth", [])
     data.setdefault("banner", {"on": False, "text": "", "wilaya": "", "id": 0})
     data.setdefault("lastAdminAlertAt", 0)
+    data.setdefault("lastNewInstallAlertAt", 0)
     if not isinstance(data.get("supportMessages"), list):
         data["supportMessages"] = []
     data.setdefault("lastSupportAlertAt", 0)
+    data.setdefault("lastPruneAt", 0)
+    if not isinstance(data.get("_stateVersion"), int):
+        data["_stateVersion"] = 0
     return data
 
 
 DATABASE_URL = os.environ.get("DATABASE_URL", "")
 _db_ready = False
+_db_status = {"ok": None, "at": 0.0, "error": None}
+_scheduler_wake = threading.Event()
+
+
+def _wake_scheduler():
+    _scheduler_wake.set()
+
+
+def _storage_mode():
+    """db | file | unconfigured (element 20). File storage is an
+    explicit local-dev opt-in only: a missing DATABASE_URL in
+    production must never silently degrade to an ephemeral file
+    that the next redeploy wipes while /health says ok."""
+    if DATABASE_URL:
+        return "db"
+    if ALLOW_FILE_STORAGE:
+        return "file"
+    return "unconfigured"
 
 
 class DbUnavailable(Exception):
     pass
 
 
+def _require_storage():
+    if _storage_mode() == "unconfigured":
+        raise DbUnavailable("storage_unconfigured")
+
+
 _ipv4_cache = {"host": None, "addr": None, "at": 0.0}
+_ipv4_lock = threading.Lock()
 
 
-def _connect(timeout=10):
+def _resolve_ipv4(host):
+    """Bounded DNS (element 20): getaddrinfo has no timeout and a
+    hung resolver used to hang every DB operation behind it. Resolve
+    in a daemon thread with a deadline; fall back to the last known
+    address rather than fail while Neon is actually reachable."""
+    now = time.time()
+    with _ipv4_lock:
+        if (_ipv4_cache["host"] == host and _ipv4_cache["addr"]
+                and now - _ipv4_cache["at"] <= 300):
+            return _ipv4_cache["addr"]
+        stale = _ipv4_cache["addr"] if _ipv4_cache["host"] == host else None
+    result = {}
+
+    def lookup():
+        try:
+            infos = socket.getaddrinfo(host, 5432, socket.AF_INET,
+                                       socket.SOCK_STREAM)
+            result["addr"] = infos[0][4][0]
+        except Exception as exc:
+            result["error"] = exc
+
+    thread = threading.Thread(target=lookup, daemon=True)
+    thread.start()
+    thread.join(3)
+    if result.get("addr"):
+        with _ipv4_lock:
+            _ipv4_cache.update(host=host, addr=result["addr"],
+                               at=time.time())
+        return result["addr"]
+    if stale:
+        return stale
+    raise OSError("dns_resolution_failed")
+
+
+def _connect(timeout=None):
     """Connect forcing IPv4. Neon hostnames also resolve to IPv6, and
     Render's network has no IPv6 route: libpq then hangs/fails with
     'Network is unreachable' (2026-12-13 stats outage). hostaddr pins
-    the IPv4 address while host= in the URL keeps TLS SNI/cert checks."""
+    the IPv4 address while host= in the URL keeps TLS SNI/cert checks.
+    Statement/lock timeouts bound every wait (element 20): a wedged
+    Neon or a lock held by a dying instance fails in seconds, not
+    whenever TCP gives up."""
     import psycopg
+    timeout = DB_CONNECT_TIMEOUT_S if timeout is None else timeout
+    options = "-c statement_timeout=%d -c lock_timeout=%d" % (
+        DB_STATEMENT_TIMEOUT_MS, DB_LOCK_TIMEOUT_MS)
     host = urllib.parse.urlparse(DATABASE_URL).hostname
     if not host or "neon.tech" not in host:
-        return psycopg.connect(DATABASE_URL, connect_timeout=timeout)
+        return psycopg.connect(DATABASE_URL, connect_timeout=timeout,
+                               options=options)
     # Use the direct (non-pooler) endpoint host: with hostaddr pinning,
     # the pooler SNI/endpoint routing rejects auth. Single instance
     # does not need PgBouncer pooling.
     direct = host.replace("-pooler", "")
-    now = time.time()
-    if _ipv4_cache["host"] != direct or now - _ipv4_cache["at"] > 300:
-        infos = socket.getaddrinfo(direct, 5432, socket.AF_INET,
-                                   socket.SOCK_STREAM)
-        _ipv4_cache.update(host=direct, addr=infos[0][4][0], at=now)
     endpoint = direct.split(".")[0]
     # channel_binding=require in the Neon URL breaks SCRAM auth when
     # hostaddr pinning is used; drop it (TLS still required by sslmode).
@@ -178,12 +370,12 @@ def _connect(timeout=10):
         parts._replace(query=urllib.parse.urlencode(query)))
     return psycopg.connect(
         conninfo, connect_timeout=timeout, host=direct,
-        hostaddr=_ipv4_cache["addr"],
-        options="endpoint=%s -c statement_timeout=8000" % endpoint)
+        hostaddr=_resolve_ipv4(direct),
+        options="endpoint=%s %s" % (endpoint, options))
 
 
 def _db():
-    return _connect(10)
+    return _connect()
 
 
 def _db_init(cur):
@@ -194,69 +386,311 @@ def _db_init(cur):
         _db_ready = True
 
 
+_PROGRAMMING_ERRORS = (TypeError, KeyError, ValueError, AttributeError,
+                       IndexError, NameError, AssertionError,
+                       ZeroDivisionError, ImportError)
+
+
+def _is_transient_db_error(exc, phase):
+    """Element 20: retry only failures that can plausibly heal.
+    Programming errors (a mutator bug, bad SQL) must surface as a
+    500 the owner can see, not be retried and masked as a 503
+    db_unavailable. Connect/commit-phase failures are transient by
+    construction (the fake-PG ambiguous-commit tests raise there);
+    work-phase failures retry only for connection/serialization/
+    resource sqlstates or psycopg/OS errors without a sqlstate."""
+    if isinstance(exc, _PROGRAMMING_ERRORS):
+        return False
+    sqlstate = getattr(exc, "sqlstate", None)
+    if sqlstate:
+        return (sqlstate[:2] in ("08", "40", "53")
+                or sqlstate in ("57P01", "55P03"))
+    if phase in ("connect", "commit"):
+        return True
+    if isinstance(exc, OSError):
+        return True
+    return type(exc).__module__.startswith("psycopg")
+
+
 def _db_retry(work):
     """Run work(cur) in one transaction, retrying transient DB failures.
 
-    Raises DbUnavailable after all attempts. NEVER falls back to an empty
-    state: a failed load that returns {} followed by a successful save
-    would wipe every install/announcement (the 2026-12-13 stats reset).
-    """
+    Raises DbUnavailable after all attempts; programming errors
+    propagate unchanged. NEVER falls back to an empty state: a failed
+    load that returns {} followed by a successful save would wipe
+    every install/announcement (the 2026-12-13 stats reset).
+    Mutators must be side-effect free (element 20): an ambiguous
+    commit re-runs work() on the committed state, so in-memory guard
+    counters are recorded by callers only after transact() returns,
+    and alert claims are recognised on the re-run instead of being
+    swallowed (see the booking/support duplicate paths)."""
+    import contextlib
     last = None
-    for attempt, delay in enumerate((0, 1)):
+    for delay in (0, 0.5):
         if delay:
             time.sleep(delay)
+        phase = "connect"
         try:
-            with _db() as conn, conn.cursor() as cur:
+            with contextlib.ExitStack() as stack:
+                conn = stack.enter_context(_db())
+                cur = stack.enter_context(conn.cursor())
+                phase = "work"
                 _db_init(cur)
                 result = work(cur)
+                phase = "commit"
                 conn.commit()
-                return result
+            _db_status.update(ok=True, at=time.time(), error=None)
+            return result
         except DbUnavailable:
             raise
         except Exception as exc:
+            if not _is_transient_db_error(exc, phase):
+                print("db work error (not retried):",
+                      type(exc).__name__,
+                      re.sub(r"postgres(ql)?://\S+", "[db]",
+                             str(exc))[:200],
+                      file=sys.stderr, flush=True)
+                raise
             last = exc
-            _ipv4_cache["at"] = 0.0
-            print("db attempt failed:", type(exc).__name__,
-                  re.sub(r"postgres(ql)?://\S+", "[db]", str(exc))[:200],
-                  file=sys.stderr, flush=True)
+            with _ipv4_lock:
+                _ipv4_cache["at"] = 0.0
+            err = type(exc).__name__ + ": " + re.sub(
+                r"postgres(ql)?://\S+", "[db]", str(exc))[:200]
+            _db_status.update(ok=False, at=time.time(), error=err)
+            print("db attempt failed:", err, file=sys.stderr, flush=True)
     raise DbUnavailable(type(last).__name__ if last else "unknown")
 
 
-_cache = {"data": None, "at": 0.0}
+# ---- versioned serialized caches (element 20) ----
+# The whole-state cache holds the exact serialized snapshot that was
+# committed (or read under the row lock), tagged with the monotonic
+# _stateVersion. A slow stale read finishing after a newer write can
+# never overwrite/regress it, uncommitted mutator state is never
+# cached, and hits are json.loads of the snapshot — no deepcopy of
+# the whole blob on every read/write.
+_cache = {"json": None, "at": 0.0, "version": -1}
+_cache_lock = threading.Lock()
+_section_cache = {}   # name -> {"json", "at", "version"}
+_install_cache = {}   # installId -> {"fields", "at"} for ping-skip
 
 
-def _cache_put(data):
-    _cache["data"] = copy.deepcopy(data)
-    _cache["at"] = time.time()
+def _cache_put(data, serialized=None):
+    version = data.get("_stateVersion", 0)
+    if serialized is None:
+        serialized = json.dumps(data, ensure_ascii=False)
+    with _cache_lock:
+        if version < _cache["version"]:
+            return False
+        _cache.update(json=serialized, at=time.time(), version=version)
+        return True
 
 
-def load_cached(max_age=20):
-    """Read-only path: serve fresh-enough cache, refresh when stale, and
-    serve stale data rather than hang/fail when Neon is unreachable."""
-    if _cache["data"] is not None and time.time() - _cache["at"] < max_age:
-        return copy.deepcopy(_cache["data"])
+def _cache_snapshot():
+    with _cache_lock:
+        return dict(_cache)
+
+
+def _section_cache_put(name, value, version):
+    serialized = json.dumps(value, ensure_ascii=False)
+    with _cache_lock:
+        current = _section_cache.get(name)
+        if current and version < current["version"]:
+            return False
+        _section_cache[name] = {"json": serialized, "at": time.time(),
+                                "version": version}
+        return True
+
+
+def _section_cache_get(name, max_age):
+    with _cache_lock:
+        entry = _section_cache.get(name)
+        if entry and time.time() - entry["at"] < max_age:
+            return json.loads(entry["json"]), entry["version"]
+    return None
+
+
+def _section_cache_invalidate(name, version_floor):
+    with _cache_lock:
+        entry = _section_cache.get(name)
+        floor = max(version_floor, entry["version"] if entry else -1)
+        _section_cache[name] = {"json": None, "at": 0.0,
+                                "version": floor}
+
+
+def _install_cache_put(install_id, fields):
+    with _cache_lock:
+        if len(_install_cache) > 5000:
+            cut = time.time() - INSTALL_CACHE_TTL_S
+            for key in [k for k, v in _install_cache.items()
+                        if v["at"] < cut]:
+                del _install_cache[key]
+        _install_cache[install_id] = {"fields": dict(fields),
+                                      "at": time.time()}
+
+
+def _install_cache_get(install_id):
+    with _cache_lock:
+        entry = _install_cache.get(install_id)
+        if entry and time.time() - entry["at"] < INSTALL_CACHE_TTL_S:
+            return dict(entry["fields"])
+    return None
+
+
+def _install_cache_drop(install_id):
+    with _cache_lock:
+        _install_cache.pop(install_id, None)
+
+
+def _read_state_file():
+    """Strict file read (element 20): a missing file is a fresh
+    install; a corrupt/unreadable/non-dict file is DbUnavailable,
+    never an empty state the next write would persist over the
+    real data (the file-mode twin of the 2026-12-13 wipe)."""
     try:
-        return load()
-    except DbUnavailable:
-        if _cache["data"] is not None:
-            return copy.deepcopy(_cache["data"])
-        raise
+        with open(DATA_FILE, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except FileNotFoundError:
+        return ensure({})
+    except Exception as exc:
+        raise DbUnavailable("state_file_unreadable") from exc
+    if not isinstance(data, dict):
+        raise DbUnavailable("state_file_corrupt")
+    return ensure(data)
+
+
+def _state_row_ids(cur):
+    cur.execute("SELECT id FROM kv WHERE id IN (1, 3)")
+    rows = cur.fetchall() if hasattr(cur, "fetchall") else []
+    return {row[0] for row in rows}
 
 
 def load():
-    if DATABASE_URL:
+    """Full state read (admin stats / maintenance paths only; hot
+    public reads use load_section projections). A missing state row
+    is a fresh install ONLY when the schema marker row is also
+    absent; marker-without-state means the row was lost and an
+    empty state must never be invented over it."""
+    _require_storage()
+    if _storage_mode() == "db":
         def work(cur):
             cur.execute("SELECT data FROM kv WHERE id=1")
             row = cur.fetchone()
-            return ensure(row[0]) if row else ensure({})
+            if row is None:
+                if 3 in _state_row_ids(cur):
+                    raise DbUnavailable("state_row_missing")
+                return ensure({})
+            if not isinstance(row[0], dict):
+                raise DbUnavailable("state_row_corrupt")
+            return ensure(row[0])
         data = _db_retry(work)
         _cache_put(data)
         return data
+    data = _read_state_file()
+    _cache_put(data)
+    return data
+
+
+def load_cached(max_age=None):
+    """Read-only whole-state path (admin stats): serve fresh-enough
+    cache, refresh when stale, serve stale rather than fail when
+    Neon is unreachable, and never regress to an older version than
+    one already seen committed."""
+    max_age = STATS_CACHE_S if max_age is None else max_age
+    snap = _cache_snapshot()
+    if snap["json"] is not None and time.time() - snap["at"] < max_age:
+        return json.loads(snap["json"])
     try:
-        with open(DATA_FILE, encoding="utf-8") as fh:
-            return ensure(json.load(fh))
-    except Exception:
-        return ensure({})
+        data = load()
+        if data.get("_stateVersion", 0) < snap["version"]:
+            # A read that started before a newer commit landed:
+            # reload once; if it still regresses, serve the newer
+            # snapshot we already hold instead of going backwards.
+            data = load()
+            if data.get("_stateVersion", 0) < snap["version"]:
+                if snap["json"] is not None:
+                    return json.loads(snap["json"])
+                raise DbUnavailable("stale_state_read")
+        return data
+    except DbUnavailable:
+        if snap["json"] is not None:
+            return json.loads(snap["json"])
+        raise
+
+
+_SECTION_DEFAULTS = {"announcements": [], "banner": {"on": False,
+                     "text": "", "wilaya": "", "id": 0},
+                     "supportMessages": [], "bookingHealth": []}
+
+
+def load_section(name, max_age=None):
+    """Projected read of one state section (element 20): Postgres
+    extracts just that JSONB key, so a public /announcements or
+    /banner hit — or an admin inbox open — no longer pulls the
+    whole installs blob out of Neon (egress) every cache expiry.
+    max_age=None means always fresh; otherwise a versioned section
+    cache serves within max_age and stale-on-outage."""
+    _require_storage()
+    if max_age is not None:
+        hit = _section_cache_get(name, max_age)
+        if hit is not None:
+            return hit[0]
+    try:
+        if _storage_mode() == "db":
+            def work(cur):
+                cur.execute(
+                    "SELECT data->%s, COALESCE("
+                    "(data->>'_stateVersion')::bigint, 0) "
+                    "FROM kv WHERE id=1", (name,))
+                row = cur.fetchone()
+                if row is None:
+                    if 3 in _state_row_ids(cur):
+                        raise DbUnavailable("state_row_missing")
+                    return (json.loads(json.dumps(
+                        _SECTION_DEFAULTS.get(name))), 0)
+                value = row[0]
+                if value is None:
+                    value = json.loads(json.dumps(
+                        _SECTION_DEFAULTS.get(name)))
+                return value, int(row[1] or 0)
+            value, version = _db_retry(work)
+        else:
+            data = _read_state_file()
+            value = data.get(name, _SECTION_DEFAULTS.get(name))
+            version = data.get("_stateVersion", 0)
+    except DbUnavailable:
+        with _cache_lock:
+            entry = _section_cache.get(name)
+        if entry and entry["json"] is not None:
+            return json.loads(entry["json"])
+        raise
+    if max_age is not None:
+        if not _section_cache_put(name, value, version):
+            # Older than a version already cached/committed: serve
+            # the newer snapshot, never regress the public view.
+            with _cache_lock:
+                entry = _section_cache.get(name)
+            if entry and entry["json"] is not None:
+                return json.loads(entry["json"])
+    return value
+
+
+def load_support_threads(hashes):
+    """Only the conversations whose secret hash was presented
+    (element 20): the filter runs inside Postgres over the JSONB
+    array instead of shipping every support message to Python on
+    each app-open fetch."""
+    _require_storage()
+    if _storage_mode() == "db":
+        def work(cur):
+            cur.execute(
+                "SELECT elem FROM kv, jsonb_array_elements("
+                "COALESCE(data->'supportMessages', '[]'::jsonb)) "
+                "AS elem WHERE id=1 AND elem->>'threadHash' = ANY(%s)",
+                (list(hashes),))
+            return [row[0] for row in cur.fetchall()]
+        return _db_retry(work)
+    return [m for m in _read_state_file()["supportMessages"]
+            if m.get("threadHash") in hashes]
 
 
 def _record_count(data):
@@ -264,16 +698,37 @@ def _record_count(data):
             + len(data.get("supportMessages", [])))
 
 
+def _shrink_refused(before, after, allow_shrink):
+    """Catastrophic-shrink guard: refuse a write that collapses the
+    record count (empty-state fallback, mutator bug) unless the
+    caller explicitly allows it (bulk delete, expiry prune,
+    register-time eviction)."""
+    if allow_shrink or before < 3:
+        return False
+    return after <= 1 or (before >= 10 and after < before * 0.2)
+
+
 class _file_lock:
     """Cross-process lock for local-file mode (two dev processes on one
-    DATA_FILE). No-op where fcntl is unavailable; _lock still serializes
-    threads inside this process."""
+    DATA_FILE), with a bounded wait (element 20): a wedged holder
+    fails the request in seconds instead of queueing threads
+    forever. No-op where fcntl is unavailable; _lock still
+    serializes threads inside this process."""
 
     def __enter__(self):
         self._fh = None
         if fcntl is not None:
             self._fh = open(DATA_FILE + ".lock", "a+")
-            fcntl.flock(self._fh, fcntl.LOCK_EX)
+            deadline = time.time() + 10
+            while True:
+                try:
+                    fcntl.flock(self._fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except OSError:
+                    if time.time() >= deadline:
+                        self._fh.close()
+                        raise DbUnavailable("state_lock_timeout")
+                    time.sleep(0.05)
         return self
 
     def __exit__(self, *exc):
@@ -283,7 +738,36 @@ class _file_lock:
         return False
 
 
-def transact(mutator):
+def _run_mutator(mutator, data, allow_shrink):
+    """Shared transact core: snapshot, mutate, enforce the dirty
+    contract. A mutator that changed state but returns dirty=False
+    would silently discard its cleanup (element 20) — that is a
+    programming error, raised loudly with the transaction rolled
+    back, never a quiet lost update. Returns
+    (result, dirty, serialized_or_None, announcements_changed,
+    banner_changed)."""
+    before_count = _record_count(data)
+    before_json = json.dumps(data, ensure_ascii=False, sort_keys=True)
+    before_ann = json.dumps(data.get("announcements"), sort_keys=True)
+    before_banner = json.dumps(data.get("banner"), sort_keys=True)
+    result, dirty = mutator(data)
+    if not dirty:
+        after_json = json.dumps(data, ensure_ascii=False, sort_keys=True)
+        if after_json != before_json:
+            raise RuntimeError("mutator_changed_state_but_dirty_false")
+        return result, False, None, False, False
+    if _shrink_refused(before_count, _record_count(data), allow_shrink):
+        raise DbUnavailable("shrink_guard")
+    data["_stateVersion"] = int(data.get("_stateVersion", 0)) + 1
+    serialized = json.dumps(data, ensure_ascii=False)
+    return (result, True, serialized,
+            json.dumps(data.get("announcements"), sort_keys=True)
+            != before_ann,
+            json.dumps(data.get("banner"), sort_keys=True)
+            != before_banner)
+
+
+def transact(mutator, allow_shrink=False):
     """Atomic read-modify-write of the whole state blob (element 9).
 
     During every Render deploy two instances are alive at once, and a
@@ -295,79 +779,266 @@ def transact(mutator):
     blocks, then re-reads the committed state and applies its own
     mutation on top. Same single-row JSONB shape as live data.
 
+    Element 20: in DB mode there is deliberately NO process-wide
+    write lock — the row lock already serializes writers, and the
+    old _lock meant one Neon outage queued every request thread
+    behind a single 20-second failure. Hot paths avoid this
+    full-blob path entirely (ping-skip / partial JSONB ping /
+    projected section reads); what remains here is low-frequency
+    (register, booking report, support, announce, admin actions).
+
     mutator(data) -> (result, dirty): mutate data in place, return
-    dirty=False to skip the write (rate-limit sheds). It may run twice
-    if _db_retry retries a transient failure, so it must derive its
-    result from data alone and be safe to re-enter on fresh state
-    (every call site is: register/delete/banner are idempotent, the
-    announce append dedupes by id, a re-run claim sees its own fresh
-    "sending" claim and yields nothing, booking-report dedupe absorbs
-    an ambiguously-committed row for identified installs, a support
-    append dedupes by client id). In-memory
-    guard counters recorded inside a mutator may double-count on such
-    a retry — that only tightens a limit, never loosens it.
+    dirty=False to skip the write (rate-limit sheds) — and then it
+    must not have changed anything (enforced). It may run twice if
+    _db_retry retries an ambiguous commit, so it must be pure:
+    derive its result from data alone, no in-memory guard counters,
+    no FCM, no prints (callers record/push after transact returns;
+    alert claims are recognised on the re-run so they are pushed
+    exactly once by the surviving attempt).
 
     A DB failure raises DbUnavailable and NEVER falls back to an empty
     state (2026-12-13 wipe); the catastrophic-shrink guard is checked
     against the locked pre-mutation state before any write.
     """
-    with _lock:
-        if DATABASE_URL:
-            def work(cur):
-                # Create the row if this is the very first write ever;
-                # a concurrent creator waits, then DO NOTHING, and the
-                # SELECT ... FOR UPDATE below serializes both of us.
-                cur.execute(
-                    "INSERT INTO kv (id, data) VALUES (1, '{}'::jsonb) "
-                    "ON CONFLICT (id) DO NOTHING")
-                cur.execute("SELECT data FROM kv WHERE id=1 FOR UPDATE")
-                row = cur.fetchone()
-                if row is None:
-                    raise DbUnavailable("state_row_missing")
-                data = ensure(row[0])
-                before = _record_count(data)
-                result, dirty = mutator(data)
-                if dirty:
-                    if before >= 3 and _record_count(data) <= 1:
-                        raise DbUnavailable("shrink_guard")
-                    cur.execute(
-                        "UPDATE kv SET data=%s::jsonb WHERE id=1",
-                        (json.dumps(data, ensure_ascii=False),))
-                return result, data
-            result, data = _db_retry(work)
-            _cache_put(data)  # only after the commit succeeded
-            return result
-        with _file_lock():
-            try:
-                with open(DATA_FILE, encoding="utf-8") as fh:
-                    data = ensure(json.load(fh))
-            except Exception:
-                data = ensure({})
-            before = _record_count(data)
-            result, dirty = mutator(data)
+    _require_storage()
+    if _storage_mode() == "db":
+        def work(cur):
+            existing = _state_row_ids(cur)
+            if 3 in existing and 1 not in existing:
+                raise DbUnavailable("state_row_missing")
+            # Create the rows if this is the very first write ever;
+            # a concurrent creator waits, then DO NOTHING, and the
+            # SELECT ... FOR UPDATE below serializes both of us.
+            cur.execute(
+                "INSERT INTO kv (id, data) VALUES (1, '{}'::jsonb) "
+                "ON CONFLICT (id) DO NOTHING")
+            cur.execute(
+                "INSERT INTO kv (id, data) VALUES "
+                "(3, '{\"schema\": 1}'::jsonb) "
+                "ON CONFLICT (id) DO NOTHING")
+            cur.execute("SELECT data FROM kv WHERE id=1 FOR UPDATE")
+            row = cur.fetchone()
+            if row is None or not isinstance(row[0], dict):
+                raise DbUnavailable("state_row_missing")
+            data = ensure(row[0])
+            result, dirty, serialized, ann_changed, banner_changed = \
+                _run_mutator(mutator, data, allow_shrink)
             if dirty:
-                if before >= 3 and _record_count(data) <= 1:
-                    raise DbUnavailable("shrink_guard")
+                cur.execute(
+                    "UPDATE kv SET data=%s::jsonb WHERE id=1",
+                    (serialized,))
+            return result, data, serialized, ann_changed, banner_changed
+        result, data, serialized, ann_changed, banner_changed = \
+            _db_retry(work)
+        # Only after the commit succeeded: cache the exact committed
+        # snapshot (or the locked read when nothing was written).
+        _cache_put(data, serialized)
+        if ann_changed:
+            _section_cache_invalidate(
+                "announcements", data.get("_stateVersion", 0))
+            _wake_scheduler()
+        if banner_changed:
+            _section_cache_invalidate(
+                "banner", data.get("_stateVersion", 0))
+        return result
+    if not _lock.acquire(timeout=10):
+        raise DbUnavailable("state_lock_timeout")
+    try:
+        with _file_lock():
+            data = _read_state_file()
+            result, dirty, serialized, ann_changed, banner_changed = \
+                _run_mutator(mutator, data, allow_shrink)
+            if dirty:
                 tmp = DATA_FILE + ".tmp"
                 with open(tmp, "w", encoding="utf-8") as fh:
-                    json.dump(data, fh, ensure_ascii=False)
+                    fh.write(serialized)
+                    fh.flush()
+                    os.fsync(fh.fileno())
                 os.replace(tmp, DATA_FILE)
+    finally:
+        _lock.release()
+    _cache_put(data, serialized)
+    if ann_changed:
+        _section_cache_invalidate(
+            "announcements", data.get("_stateVersion", 0))
+        _wake_scheduler()
+    if banner_changed:
+        _section_cache_invalidate("banner", data.get("_stateVersion", 0))
+    return result
+
+
+def _ping_known_db(install_id, fields):
+    """Partial JSONB ping update (element 20): merge the changed
+    fields into installs[install_id] inside Postgres and return the
+    updated record + new state version — a few hundred bytes each
+    way instead of reading and rewriting the whole blob for the
+    most frequent write the server gets. Returns None when the
+    install is unknown (caller falls through to full register)."""
+    def work(cur):
+        cur.execute(
+            "UPDATE kv SET data = jsonb_set("
+            "jsonb_set(data, ARRAY['installs', %s], "
+            "(data->'installs'->%s) || %s::jsonb), "
+            "'{_stateVersion}', to_jsonb(COALESCE("
+            "(data->>'_stateVersion')::bigint, 0) + 1)) "
+            "WHERE id=1 AND jsonb_typeof(data->'installs'->%s) "
+            "= 'object' "
+            "RETURNING data->'installs'->%s, "
+            "(data->>'_stateVersion')::bigint",
+            (install_id, install_id,
+             json.dumps(fields, ensure_ascii=False),
+             install_id, install_id))
+        row = cur.fetchone()
+        return (row[0], int(row[1] or 0)) if row else None
+    result = _db_retry(work)
+    if result is not None:
+        # Whole-state snapshot is now behind; keep its version floor
+        # so a stale read cannot regress the cache, drop the body.
+        with _cache_lock:
+            if result[1] > _cache["version"]:
+                _cache.update(json=None, at=0.0, version=result[1])
+    return result
+
+
+# ---- persistent global admin-failure counter (element 18) ----
+# Stored OUTSIDE the main state blob (kv row id=2 / sidecar file): a
+# guessing flood must not force a rewrite of the whole installs blob
+# per attempt (Neon egress), and the counter must survive Render
+# sleep/restart and be atomic across deploy-overlap instances
+# (SELECT ... FOR UPDATE on its own row; flock in file mode). The
+# correct-password path never touches it, so a counter/DB failure can
+# never lock the owner out.
+def _admin_counter_default():
+    return {"failures": [], "nextSlot": 0.0, "lastAlertAt": 0.0}
+
+
+def _admin_counter_file():
+    return DATA_FILE + ".admin-guard.json"
+
+
+def _admin_counter_transact(mutator):
+    """Atomic read-modify-write of the admin counter state.
+    mutator(state) -> (result, dirty), same contract as transact()."""
+    _require_storage()
+    if _storage_mode() == "db":
+        def work(cur):
+            cur.execute(
+                "INSERT INTO kv (id, data) VALUES (%s, '{}'::jsonb) "
+                "ON CONFLICT (id) DO NOTHING", (2,))
+            cur.execute("SELECT data FROM kv WHERE id=%s FOR UPDATE", (2,))
+            row = cur.fetchone()
+            state = row[0] if row and isinstance(row[0], dict) else {}
+            for key, value in _admin_counter_default().items():
+                state.setdefault(key, value)
+            result, dirty = mutator(state)
+            if dirty:
+                cur.execute("UPDATE kv SET data=%s::jsonb WHERE id=%s",
+                            (json.dumps(state, ensure_ascii=False), 2))
             return result
+        return _db_retry(work)
+    if not _lock.acquire(timeout=10):
+        raise DbUnavailable("state_lock_timeout")
+    try:
+        return _admin_counter_file_transact(mutator)
+    finally:
+        _lock.release()
 
 
-_db_status = {"ok": None, "at": 0.0, "error": None}
+def _admin_counter_file_transact(mutator):
+    with _file_lock():
+        # Strict read (element 20): a corrupt counter file must not
+        # silently reset the guessing evidence to zero.
+        try:
+            with open(_admin_counter_file(), encoding="utf-8") as fh:
+                state = json.load(fh)
+        except FileNotFoundError:
+            state = {}
+        except Exception as exc:
+            raise DbUnavailable("admin_counter_unreadable") from exc
+        if not isinstance(state, dict):
+            raise DbUnavailable("admin_counter_corrupt")
+        for key, value in _admin_counter_default().items():
+            state.setdefault(key, value)
+        result, dirty = mutator(state)
+        if dirty:
+            tmp = _admin_counter_file() + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(state, fh, ensure_ascii=False)
+            os.replace(tmp, _admin_counter_file())
+        return result
+
+
+def _record_admin_failure(now=None):
+    """Atomically record one wrong admin password globally and reserve
+    its reply slot. Returns (failures_in_window, delay_s, alert_count):
+    delay is the fixed ADMIN_FAIL_DELAY_S, with concurrent/distributed
+    failures spaced one delay apart via the persistent nextSlot, capped
+    at ADMIN_FAIL_MAX_WAIT_S so threads cannot pile up unboundedly.
+    alert is (count, claim_ts) set once per cooldown when the window
+    count crosses
+    ADMIN_GLOBAL_FAIL_ALERT. A counter-store failure still returns the
+    fixed delay: guessing stays slowed, and the correct password (which
+    never reaches here) stays unblockable."""
+    now = time.time() if now is None else now
+
+    def mutate(state):
+        cut = now - ADMIN_FAILURE_WINDOW_S
+        failures = [t for t in state.get("failures", [])
+                    if isinstance(t, (int, float)) and t >= cut]
+        failures.append(now)
+        state["failures"] = failures[-1000:]
+        delay = max(0.0, ADMIN_FAIL_DELAY_S)
+        reply_at = max(now + delay, float(state.get("nextSlot") or 0)
+                       + (delay if float(state.get("nextSlot") or 0) > now
+                          else 0.0))
+        state["nextSlot"] = reply_at
+        wait = min(max(0.0, ADMIN_FAIL_MAX_WAIT_S), reply_at - now)
+        alert = None
+        if (len(failures) >= ADMIN_GLOBAL_FAIL_ALERT
+                and now - float(state.get("lastAlertAt") or 0)
+                >= ADMIN_FAIL_ALERT_COOLDOWN_S):
+            state["lastAlertAt"] = now
+            alert = (len(failures), now)
+        return (len(failures), wait, alert), True
+
+    try:
+        return _admin_counter_transact(mutate)
+    except Exception as exc:
+        print("admin counter unavailable:", type(exc).__name__,
+              file=sys.stderr, flush=True)
+        return 0, max(0.0, ADMIN_FAIL_DELAY_S), None
+
+
+def _admin_failure_count(now=None):
+    """Failures inside the window, from the persistent counter."""
+    now = time.time() if now is None else now
+    cut = now - ADMIN_FAILURE_WINDOW_S
+    try:
+        return _admin_counter_transact(
+            lambda state: (sum(1 for t in state.get("failures", [])
+                               if isinstance(t, (int, float))
+                               and t >= cut), False))
+    except Exception:
+        return 0
 
 
 def db_probe():
-    """Real-connectivity check; result cached for /health. Render's health
-    checker disconnects after a few seconds, so /health itself must reply
-    instantly from cache and never wait on Neon (a synchronous probe kept
-    the 2026-12-13 deploy stuck in update_in_progress)."""
-    if not DATABASE_URL:
-        _db_status.update(ok=False, at=time.time())
+    """Real-connectivity check for the ADMIN health view only
+    (element 20): public /health answers from process state and
+    leaks nothing, and nothing probes Neon on a timer any more —
+    _db_status is maintained by actual DB operations, so an idle
+    server lets Neon suspend instead of waking it every 45 s."""
+    mode = _storage_mode()
+    if mode == "unconfigured":
+        _db_status.update(ok=False, at=time.time(),
+                          error="storage_unconfigured")
         return False
+    if mode == "file":
+        _db_status.update(ok=True, at=time.time(), error=None)
+        return True
     try:
-        with _connect(8) as conn, conn.cursor() as cur:
+        with _connect(DB_CONNECT_TIMEOUT_S) as conn, \
+                conn.cursor() as cur:
             cur.execute("SELECT 1")
             cur.fetchone()
         _db_status.update(ok=True, at=time.time(), error=None)
@@ -382,11 +1053,21 @@ def db_probe():
 
 # ---- FCM HTTP v1 via service account (optional) ----
 _fcm_token = {"value": None, "exp": 0}
+_fcm_token_lock = threading.Lock()
 
 
 def fcm_access_token(sa):
     if _fcm_token["value"] and time.time() < _fcm_token["exp"] - 60:
         return _fcm_token["value"]
+    with _fcm_token_lock:
+        # Double-checked: concurrent pushes share one token fetch
+        # instead of stampeding the OAuth endpoint (element 20).
+        if _fcm_token["value"] and time.time() < _fcm_token["exp"] - 60:
+            return _fcm_token["value"]
+        return _fcm_access_token_locked(sa)
+
+
+def _fcm_access_token_locked(sa):
     from cryptography.hazmat.primitives import hashes, serialization
     from cryptography.hazmat.primitives.asymmetric import padding
 
@@ -409,7 +1090,7 @@ def fcm_access_token(sa):
         "assertion": jwt,
     }).encode()
     req = urllib.request.Request("https://oauth2.googleapis.com/token", data=body)
-    with urllib.request.urlopen(req, timeout=20) as resp:
+    with urllib.request.urlopen(req, timeout=FCM_TIMEOUT_S) as resp:
         tok = json.loads(resp.read())
     _fcm_token["value"] = tok["access_token"]
     _fcm_token["exp"] = time.time() + int(tok.get("expires_in", 3600))
@@ -433,38 +1114,58 @@ def parse_send_at(value):
 
 
 # ---- abuse guard state (in-memory; resets on Render sleep/restart) ----
-# The global new-install breaker below is computed from stored firstSeen
-# timestamps, so it survives restarts; per-IP windows do not (accepted
-# weakness: the persistent breaker + install cap still bound minting).
+# Per-IP windows are in-memory (accepted: ceilings are residence-sized
+# and only stop machine-speed minting from one address). What must NOT
+# reset is persistent: the global new-install alert is computed from
+# stored firstSeen timestamps + a stored cooldown claim, and admin
+# failures live in the persistent counter above (element 18).
 _guard_lock = threading.Lock()
 _ip_hits = {}        # (bucket, ip) -> deque[timestamps]
 _ping_buckets = {}   # installId -> [tokens, updated_at]
-_admin_failures = {}  # ip -> [deque[timestamps], locked_until]
+_admin_failures = {}  # ip -> deque[timestamps] (logging only, no lockout)
 
 
-def _reset_guard_state():
-    """Test hook: clear every in-memory guard counter."""
+def _reset_guard_state(clear_persistent=True):
+    """Test hook: clear in-memory guard counters (and, in file mode,
+    the persistent admin counter; clear_persistent=False simulates a
+    restart, where the persistent counter must survive)."""
     with _guard_lock:
         _ip_hits.clear()
         _ping_buckets.clear()
         _admin_failures.clear()
+    with _cache_lock:
+        _cache.update(json=None, at=0.0, version=-1)
+        _section_cache.clear()
+        _install_cache.clear()
+    if clear_persistent and _storage_mode() == "file":
+        def clear(state):
+            state.update(_admin_counter_default())
+            return None, True
+        try:
+            _admin_counter_transact(clear)
+        except Exception:
+            pass
+
+
+def _ip_count_locked(bucket, ip, window, now):
+    if len(_ip_hits) > 10000:  # bound memory under IP rotation
+        stale = [k for k, dq in _ip_hits.items()
+                 if not dq or dq[-1] < now - 86400]
+        for k in stale:
+            del _ip_hits[k]
+    dq = _ip_hits.get((bucket, ip))
+    if not dq:
+        return 0
+    cut = now - window
+    while dq and dq[0] < cut:
+        dq.popleft()
+    return len(dq)
 
 
 def _ip_count(bucket, ip, window, now=None):
     now = time.time() if now is None else now
     with _guard_lock:
-        if len(_ip_hits) > 10000:  # bound memory under IP rotation
-            stale = [k for k, dq in _ip_hits.items()
-                     if not dq or dq[-1] < now - 86400]
-            for k in stale:
-                del _ip_hits[k]
-        dq = _ip_hits.get((bucket, ip))
-        if not dq:
-            return 0
-        cut = now - window
-        while dq and dq[0] < cut:
-            dq.popleft()
-        return len(dq)
+        return _ip_count_locked(bucket, ip, window, now)
 
 
 def _ip_record(bucket, ip, now=None):
@@ -474,18 +1175,35 @@ def _ip_record(bucket, ip, now=None):
 
 
 def _ip_allow(bucket, ip, limit, window):
-    """Sliding-window check-and-record for one IP bucket."""
+    """Sliding-window check-and-record for one IP bucket, atomic under
+    one lock hold (element 18): the old count-then-record released the
+    lock between check and record, so concurrent requests could all
+    pass the same limit check before any of them recorded."""
     now = time.time()
-    if _ip_count(bucket, ip, window, now) >= limit:
-        return False
-    _ip_record(bucket, ip, now)
-    return True
+    with _guard_lock:
+        if _ip_count_locked(bucket, ip, window, now) >= limit:
+            return False
+        _ip_hits.setdefault((bucket, ip), deque()).append(now)
+        return True
+
+
+def _ping_tokens_available(install_id, now=None):
+    """Peek without consuming (element 20): the token is consumed
+    only after the ping write commits, so a retried mutator can
+    never burn two tokens for one ping."""
+    now = time.time() if now is None else now
+    with _guard_lock:
+        tok, upd = _ping_buckets.get(
+            install_id, (float(KNOWN_PING_BURST), now))
+        return min(float(KNOWN_PING_BURST),
+                   tok + (now - upd) / max(1, KNOWN_PING_REFILL_S))
 
 
 def _take_ping_token(install_id):
     now = time.time()
     with _guard_lock:
-        tok, upd = _ping_buckets.get(install_id, (float(KNOWN_PING_BURST), now))
+        tok, upd = _ping_buckets.get(
+            install_id, (float(KNOWN_PING_BURST), now))
         tok = min(float(KNOWN_PING_BURST),
                   tok + (now - upd) / max(1, KNOWN_PING_REFILL_S))
         if tok < 1:
@@ -495,33 +1213,71 @@ def _take_ping_token(install_id):
         return True
 
 
+def _forget_installs(install_ids):
+    """Post-commit cleanup for pruned/evicted/deleted installs:
+    called by handlers only after transact() returns, never from
+    inside a mutator (element 20 purity)."""
+    if not install_ids:
+        return
+    with _guard_lock:
+        for iid in install_ids:
+            _ping_buckets.pop(iid, None)
+    for iid in install_ids:
+        _install_cache_drop(iid)
+
+
 def _ts_of(value):
     dt = parse_send_at(value)
     return dt.timestamp() if dt else None
 
 
 def _prune_expired(data, now=None):
-    """Drop installs unseen for EXPIRY_DAYS, oldest first. Keeps at
-    least 2 records total so a poisoned all-expired state can never
-    trip transact()'s catastrophic-shrink guard and wedge registration."""
+    """Drop every install unseen for EXPIRY_DAYS (element 20: this
+    now runs in daily maintenance, not only when the 20000 cap is
+    reached, so dead records no longer live forever). Pure: returns
+    the removed ids; the caller forgets their guard buckets only
+    after the write commits. Callers pass allow_shrink=True to
+    transact() — pruning an all-expired state to zero is legitimate
+    and must not trip the catastrophic-shrink guard."""
     now = time.time() if now is None else now
     cut = now - EXPIRY_DAYS * 86400
     installs = data["installs"]
-    expired = []
-    for iid, inst in installs.items():
+    removed = []
+    for iid, inst in list(installs.items()):
+        if not isinstance(inst, dict):
+            removed.append(iid)
+            continue
         seen = _ts_of(inst.get("lastSeen") or inst.get("firstSeen"))
         if seen is None or seen < cut:
-            expired.append((seen or 0, iid))
-    expired.sort()
-    max_remove = len(installs) + len(data["announcements"]) - 2
-    removed = 0
-    for _, iid in expired:
-        if removed >= max_remove:
-            break
+            removed.append(iid)
+    for iid in removed:
         del installs[iid]
-        with _guard_lock:
-            _ping_buckets.pop(iid, None)
-        removed += 1
+    return removed
+
+
+def _make_room_for_install(data, now=None):
+    """Free a slot for a new install at the cap (element 18): expired
+    records first, then least-recently-seen, however active the rest
+    look. The old cap refused the newcomer once 20000 records existed,
+    so fake installs kept alive by pinging poisoned registration for
+    everyone; eviction means a newcomer always lands and the stalest
+    record (fake or dormant) churns out instead. Pure (element 20):
+    returns the evicted ids for post-commit forgetting."""
+    now = time.time() if now is None else now
+    cap = max(2, MAX_INSTALLS)
+    installs = data["installs"]
+    if len(installs) < cap:
+        return []
+    removed = _prune_expired(data, now)
+    while len(installs) >= cap:
+        oldest = min(
+            installs.items(),
+            key=lambda kv: ((_ts_of(kv[1].get("lastSeen")
+                                    or kv[1].get("firstSeen"))
+                             if isinstance(kv[1], dict) else None) or 0,
+                            kv[0]))[0]
+        del installs[oldest]
+        removed.append(oldest)
     return removed
 
 
@@ -570,140 +1326,591 @@ def _support_unread(data):
     return sum(1 for m in data["supportMessages"] if not m.get("read"))
 
 
-def _support_add(data, item, now):
-    """transact() mutator: store one support message.
+def _thread_hash(secret):
+    """Stored form of a conversation secret (element 13): SHA-256 hex.
+    The secret itself never reaches storage or the admin inbox, so a
+    state dump or an admin screenshot cannot be used to read replies,
+    and the hash cannot be reversed into the secret."""
+    return hashlib.sha256(secret.encode()).hexdigest()
 
-    Returns ((status, alert_unread), dirty); status is "stored",
+
+def _support_replies(msg):
+    replies = msg.get("replies")
+    return replies if isinstance(replies, list) else []
+
+
+def _support_admin_view(msg):
+    """Admin inbox shape: everything except the thread hash, plus
+    canReply (a pre-element-13 message has no return channel) and the
+    identity verdict (element 15): POST /support is unauthenticated
+    and name/matricule are free text anyone can type, so an attached
+    identity is ALWAYS unverified — the admin UI must label it
+    «هوية غير موثقة» and never present it as the real student."""
+    view = {k: v for k, v in msg.items() if k != "threadHash"}
+    view["replies"] = _support_replies(msg)
+    view["canReply"] = bool(msg.get("threadHash"))
+    view["identityVerified"] = False
+    view["identityUnverified"] = bool(msg.get("name")
+                                      or msg.get("matricule"))
+    return view
+
+
+def _support_student_view(msg):
+    """What the secret holder reads back: own text + the reply thread.
+    No identity fields (the student knows who they are), no hash."""
+    return {"id": msg.get("id"), "text": msg.get("text", ""),
+            "at": msg.get("at", ""),
+            "lastAt": msg.get("lastAt") or msg.get("at", ""),
+            "replies": [{"id": r.get("id"), "from": r.get("from", ""),
+                         "text": r.get("text", ""), "at": r.get("at", "")}
+                        for r in _support_replies(msg)
+                        if isinstance(r, dict)]}
+
+
+def _claim_support_alert(data, now):
+    """Claim the admin-alert push slot under the state lock (cooldown),
+    returning the unread count to announce or None."""
+    if now - float(data.get("lastSupportAlertAt", 0) or 0) \
+            >= SUPPORT_ALERT_COOLDOWN_S:
+        data["lastSupportAlertAt"] = now
+        return _support_unread(data)
+    return None
+
+
+def _release_alert_claim(field, claim):
+    """Give back a claimed alert slot after FCM finally failed
+    (elements 15+20): the cooldown must not swallow the only
+    alert. Only our own claim is released — a newer claim (a
+    later event already re-alerted) stays spent."""
+    def mutate(data):
+        if float(data.get(field, 0) or 0) == claim:
+            data[field] = 0
+            return True, True
+        return False, False
+    try:
+        return transact(mutate)
+    except DbUnavailable:
+        return False
+
+
+def _release_support_alert(claim):
+    return _release_alert_claim("lastSupportAlertAt", claim)
+
+
+def _release_admin_alert_claim(claim):
+    def mutate(state):
+        if float(state.get("lastAlertAt", 0) or 0) == claim:
+            state["lastAlertAt"] = 0
+            return True, True
+        return False, False
+    try:
+        return _admin_counter_transact(mutate)
+    except Exception:
+        return False
+
+
+def _push_alert(title, body, field, claim, typ="admin_alert",
+                attempt=0, release=None):
+    """Admin alert push with bounded retry + claim release
+    (element 20, generalising element 15's support alert): the
+    cooldown is stamped at claim time so two instances cannot both
+    push, but if FCM never accepts, the claim is released so the
+    next event re-alerts instead of the alert being lost for the
+    whole cooldown."""
+    sent, detail = send_fcm(title, body, None, ADMIN_TOPIC, typ)
+    if sent:
+        return True
+    print("alert FCM failed (%s) field=%s attempt %d"
+          % (detail, field, attempt), file=sys.stderr, flush=True)
+    if attempt < ALERT_RETRIES:
+        timer = threading.Timer(
+            ALERT_RETRY_S,
+            lambda: _push_alert(title, body, field, claim, typ,
+                                attempt + 1, release))
+        timer.daemon = True
+        timer.start()
+    elif release is not None:
+        release()
+    else:
+        _release_alert_claim(field, claim)
+    return False
+
+
+def _push_alert_async(title, body, field, claim, typ="admin_alert",
+                      release=None):
+    """Fire-and-forget on a daemon thread: FCM latency (token +
+    send, each bounded by FCM_TIMEOUT_S) never holds an HTTP
+    handler thread or delays a reply (element 20)."""
+    threading.Thread(target=_push_alert,
+                     args=(title, body, field, claim, typ, 0, release),
+                     daemon=True).start()
+
+
+def _support_alert_push(unread, claim, attempt=0):
+    """Push the admin support alert AFTER the student already got
+    their HTTP reply (element 15). On FCM failure retry a bounded
+    number of times, then release the claim so the next incoming
+    message re-alerts; never let the cooldown eat the alert."""
+    sent, detail = send_fcm(
+        "رسالة دعم جديدة",
+        "رسائل دعم غير مقروءة: %d. افتح قسم المسؤول لقراءتها." % unread,
+        None, ADMIN_TOPIC, "support")
+    if sent:
+        return True
+    print("support alert FCM failed (%s), attempt %d" % (detail, attempt),
+          file=sys.stderr, flush=True)
+    if attempt < SUPPORT_ALERT_RETRIES:
+        timer = threading.Timer(
+            SUPPORT_ALERT_RETRY_S,
+            lambda: _support_alert_retry(claim, attempt + 1))
+        timer.daemon = True
+        timer.start()
+    else:
+        _release_support_alert(claim)
+    return False
+
+
+def _support_alert_push_async(unread, claim):
+    threading.Thread(target=_support_alert_push, args=(unread, claim),
+                     daemon=True).start()
+
+
+def _support_alert_retry(claim, attempt):
+    """Retry only if the claim is still ours and messages are still
+    unread (the admin may have read them meanwhile); refresh the
+    unread count so the push never announces a stale number."""
+    def check(data):
+        if float(data.get("lastSupportAlertAt", 0) or 0) != claim:
+            return None, False
+        unread = _support_unread(data)
+        if unread == 0:
+            data["lastSupportAlertAt"] = 0
+            return 0, True
+        return unread, False
+    try:
+        unread = transact(check)
+    except DbUnavailable:
+        unread = None
+    if unread:
+        _support_alert_push(unread, claim, attempt)
+    elif unread is None and attempt <= SUPPORT_ALERT_RETRIES:
+        timer = threading.Timer(
+            SUPPORT_ALERT_RETRY_S,
+            lambda: _support_alert_retry(claim, attempt + 1))
+        timer.daemon = True
+        timer.start()
+
+
+def _support_bulk(data, action, ids, scope):
+    """transact() mutator: bulk mark-read/unread/delete (element 15)
+    so a flood is cleared in one action instead of message by
+    message while the 500-unread cap keeps real students out.
+    Exactly one selector: an explicit id list, or a scope of
+    all/read/unread. Returns ((affected, unread), dirty)."""
+    def selected(m):
+        if ids is not None:
+            return str(m.get("id")) in ids
+        if scope == "read":
+            return bool(m.get("read"))
+        if scope == "unread":
+            return not m.get("read")
+        return True  # scope == "all"
+    if action == "delete":
+        before = len(data["supportMessages"])
+        data["supportMessages"] = [
+            m for m in data["supportMessages"] if not selected(m)]
+        affected = before - len(data["supportMessages"])
+        return (affected, _support_unread(data)), affected > 0
+    want = action == "read"
+    affected = 0
+    for m in data["supportMessages"]:
+        if selected(m) and bool(m.get("read")) != want:
+            m["read"] = want
+            affected += 1
+    return (affected, _support_unread(data)), affected > 0
+
+
+def _support_duplicate_alert(data, now):
+    """Alert owed on a duplicate (element 20): if the first attempt
+    committed message+claim but the connection died before we
+    learned of it, the re-run sees a duplicate whose claim stamp is
+    exactly our claim time — the push is still owed and must not be
+    swallowed. A later genuine client retry re-alerts only if the
+    cooldown has elapsed and messages are still unread.
+    Returns (alert_unread_or_None, dirty)."""
+    unread = _support_unread(data)
+    if unread == 0:
+        return None, False
+    if float(data.get("lastSupportAlertAt", 0) or 0) == now:
+        return unread, False
+    alert = _claim_support_alert(data, now)
+    return alert, alert is not None
+
+
+def _support_add(data, item, now):
+    """transact() mutator: store one support message (element 10) or a
+    student follow-up in an existing conversation (element 13).
+
+    Returns ((status, alert_unread, root_id), dirty); status is
+    "stored" (new conversation), "followup" (appended to the thread
+    whose hash item carries — identity fields on a follow-up are
+    ignored by the caller, so an anonymous thread stays anonymous),
     "duplicate" (same client id already stored — an ambiguous-commit
     retry re-running this mutator, or a client retry, must not double
-    the message or re-alert), "rate" (global hourly cap) or
-    "inbox_full". Room is made by dropping the oldest READ messages
-    first; an inbox full of unread messages rejects loudly instead of
-    silently evicting a message the admin never saw. The FCM alert is
-    claimed here (lastSupportAlertAt) under the state lock so two
-    instances cannot both push, and is rate-limited by the cooldown so
-    a flood cannot spam the admin's phone; the push itself happens
-    after commit, outside transact()."""
+    the message; an alert still owed from an ambiguous commit is
+    returned so it is pushed once), "rate" (global hourly cap, new
+    conversations only; follow-ups are bounded by the per-IP limit and
+    the per-thread reply cap), "thread_full" or "inbox_full". Room is
+    made by dropping the oldest READ messages first; an inbox full of
+    unread messages rejects loudly instead of silently evicting a
+    message the admin never saw. The FCM alert is claimed here
+    (lastSupportAlertAt) under the state lock so two instances cannot
+    both push, and is rate-limited by the cooldown so a flood cannot
+    spam the admin's phone; the push itself happens after commit,
+    outside transact()."""
     messages = data["supportMessages"]
+    thread_hash = item.get("threadHash")
+    if thread_hash:
+        for msg in messages:
+            if msg.get("threadHash") != thread_hash:
+                continue
+            replies = _support_replies(msg)
+            if str(msg.get("id")) == str(item["id"]) or any(
+                    str(r.get("id")) == str(item["id"]) for r in replies
+                    if isinstance(r, dict)):
+                alert, dirty = _support_duplicate_alert(data, now)
+                return ("duplicate", alert, msg.get("id")), dirty
+            if len(replies) >= SUPPORT_MAX_REPLIES:
+                return ("thread_full", None, msg.get("id")), False
+            replies.append({"id": item["id"], "from": "student",
+                            "text": item["text"], "at": item["at"]})
+            msg["replies"] = replies
+            msg["read"] = False
+            msg["lastAt"] = item["at"]
+            return ("followup", _claim_support_alert(data, now),
+                    msg.get("id")), True
     if any(str(m.get("id")) == str(item["id"]) for m in messages):
-        return ("duplicate", None), False
-    recent = sum(1 for m in messages
-                 if (_ts_of(m.get("at")) or 0) >= now - 3600)
-    if recent >= SUPPORT_GLOBAL_PER_HOUR:
-        return ("rate", None), False
+        alert, dirty = _support_duplicate_alert(data, now)
+        return ("duplicate", alert, item["id"]), dirty
+    # Cleanup first, and persist it even when the send is then
+    # rejected (element 20): evicting read messages to make room
+    # must not be thrown away by a later rate/inbox refusal.
     dirty = False
     while len(messages) >= SUPPORT_MAX_STORED:
         oldest_read = next((i for i, m in enumerate(messages)
                             if m.get("read")), None)
         if oldest_read is None:
-            return ("inbox_full", None), dirty
+            return ("inbox_full", None, item["id"]), dirty
         del messages[oldest_read]
         dirty = True
+    recent = sum(1 for m in messages
+                 if (_ts_of(m.get("at")) or 0) >= now - 3600)
+    if recent >= SUPPORT_GLOBAL_PER_HOUR:
+        return ("rate", None, item["id"]), dirty
+    item.setdefault("replies", [])
+    item["lastAt"] = item["at"]
     messages.append(item)
-    alert = None
-    if now - float(data.get("lastSupportAlertAt", 0) or 0) \
-            >= SUPPORT_ALERT_COOLDOWN_S:
-        data["lastSupportAlertAt"] = now
-        alert = _support_unread(data)
-    return ("stored", alert), True
+    return ("stored", _claim_support_alert(data, now), item["id"]), True
+
+
+def _support_admin_reply(data, target_id, reply):
+    """transact() mutator: append the developer's reply to one
+    conversation (element 13). Returns ((status, thread_hash), dirty);
+    status "ok", "duplicate" (same reply id — admin double-tap or an
+    ambiguous-commit retry), "not_found", "no_channel" (message from
+    before element 13: no secret was ever issued, so there is nobody
+    to reply to) or "thread_full". The thread hash is returned only
+    so the caller can push the generic FCM wake-up to its topic after
+    commit; it is never sent to any client."""
+    for msg in data["supportMessages"]:
+        if str(msg.get("id")) != str(target_id):
+            continue
+        if not msg.get("threadHash"):
+            return ("no_channel", None), False
+        replies = _support_replies(msg)
+        if any(str(r.get("id")) == str(reply["id"]) for r in replies
+               if isinstance(r, dict)):
+            return ("duplicate", msg["threadHash"]), False
+        if len(replies) >= SUPPORT_MAX_REPLIES:
+            return ("thread_full", None), False
+        replies.append(reply)
+        msg["replies"] = replies
+        msg["read"] = True
+        msg["lastAt"] = reply["at"]
+        return ("ok", msg["threadHash"]), True
+    return ("not_found", None), False
+
+
+def _announcement_due_at(item, now):
+    """When this announcement next needs the sender, or None.
+    Covers scheduled items, immediate items whose push is still
+    pending (element 20), and in-flight claims (stale time)."""
+    status = item.get("status")
+    push = item.get("pushStatus")
+    if status == "sending" or push == "sending":
+        claimed = _ts_of(item.get("claimedAt")) or 0
+        return claimed + SEND_CLAIM_STALE_S
+    if status == "scheduled":
+        when = parse_send_at(item.get("sendAt"))
+        if not when:
+            return None
+        return max(when.timestamp(),
+                   _ts_of(item.get("nextAttemptAt")) or 0)
+    if status == "sent" and push == "pending":
+        return _ts_of(item.get("nextAttemptAt")) or 0
+    return None
+
+
+def _claim_one(data, now, claimant):
+    """transact() mutator: claim ONE due announcement (element 20).
+
+    The old bulk claim marked every due item "sending" then sent
+    serially: with several items and slow FCM, later claims went
+    stale mid-batch, another instance reclaimed and re-sent them —
+    duplicates. Claiming one, sending it, finalizing it, then
+    claiming the next keeps every claim fresh.
+    claimId is claimant-scoped and generated BEFORE transact, so an
+    ambiguous commit re-run recognises its own claim and resumes
+    the send instead of leaving the item stuck until stale.
+    Runs under the state-row lock: exactly one instance claims."""
+    candidates = []
+    for item in data["announcements"]:
+        if not isinstance(item, dict):
+            continue
+        claim_id = str(item.get("claimId") or "")
+        if claim_id.startswith(claimant + ":"):
+            return dict(item), False  # our ambiguous-commit claim
+        due_at = _announcement_due_at(item, now)
+        if due_at is None or due_at > now:
+            continue
+        candidates.append((due_at, item))
+    if not candidates:
+        return None, False
+    candidates.sort(key=lambda pair: pair[0])
+    item = candidates[0][1]
+    if item.get("status") == "sent":
+        item["pushStatus"] = "sending"
+    else:
+        item["status"] = "sending"
+    item["claimedAt"] = datetime.fromtimestamp(
+        now, timezone.utc).isoformat()
+    item["claimId"] = claimant + ":" + str(item.get("id"))
+    return dict(item), True
 
 
 def _claim_due(data, now):
-    """transact() mutator: claim every due scheduled announcement.
-
-    Runs under the state-row lock, so when two instances' scheduler
-    loops fire together (Render deploy overlap) exactly one of them
-    sees "scheduled" and claims; the other blocks, re-reads, sees the
-    fresh "sending" claim and yields nothing — one sender only.
-    claimId ties the claim to this claimant: finalize refuses to touch
-    an item whose claim was reclaimed by someone else meanwhile."""
-    due = []
-    for item in data["announcements"]:
-        status = item.get("status")
-        if status == "sending":
-            claimed = _ts_of(item.get("claimedAt")) or 0
-            if now - claimed < SEND_CLAIM_STALE_S:
-                continue
-            status = "scheduled"  # stale claim: reclaim below
-        if status != "scheduled":
-            continue
-        when = parse_send_at(item.get("sendAt"))
-        if not when or when.timestamp() > now:
-            continue
-        retry_at = _ts_of(item.get("nextAttemptAt")) or 0
-        if retry_at > now:
-            continue
-        item["status"] = "sending"
-        item["claimedAt"] = now_iso()
-        item["claimId"] = uuid.uuid4().hex
-        due.append(dict(item))
-    return due, bool(due)
+    """Compatibility wrapper: claim at most one due item."""
+    item, dirty = _claim_one(data, now, uuid.uuid4().hex)
+    return ([item] if item else []), dirty
 
 
 def _finalize_due(data, item, sent, detail):
-    """transact() mutator: record the FCM outcome for our own claim."""
+    """transact() mutator: record the FCM outcome for our own claim.
+    Pure (element 20): returns (backoff_s_or_None, dirty); the
+    caller logs after commit."""
     for stored in data["announcements"]:
         if str(stored.get("id")) != str(item.get("id")):
             continue
-        if (stored.get("status") != "sending"
-                or stored.get("claimId") != item.get("claimId")):
+        if stored.get("claimId") != item.get("claimId"):
             # Deleted, or our claim went stale and another instance
             # reclaimed it: that instance owns the outcome now.
             return None, False
         if sent:
             stored["status"] = "sent"
-            stored["at"] = now_iso()
+            stored["pushStatus"] = "sent"
+            stored["sentAt"] = now_iso()
             stored.pop("claimedAt", None)
             stored.pop("claimId", None)
             stored.pop("nextAttemptAt", None)
-        else:
-            attempts = _safe_int(stored.get("attempts"), 0, 10 ** 6) + 1
-            backoff = min(SCHEDULED_RETRY_MAX_S,
-                          SCHEDULED_RETRY_BASE_S * (2 ** min(attempts, 6)))
+            return None, True
+        attempts = _safe_int(stored.get("attempts"), 0, 10 ** 6) + 1
+        backoff = min(SCHEDULED_RETRY_MAX_S,
+                      SCHEDULED_RETRY_BASE_S * (2 ** min(attempts, 6)))
+        if stored.get("status") == "sending":
             stored["status"] = "scheduled"
-            stored["attempts"] = attempts
-            stored["lastError"] = str(detail)[:120]
-            stored["lastAttemptAt"] = now_iso()
-            stored["nextAttemptAt"] = datetime.fromtimestamp(
-                time.time() + backoff, timezone.utc).isoformat()
-            stored.pop("claimedAt", None)
-            stored.pop("claimId", None)
-            print("scheduled announcement %s FCM failed (%s), "
-                  "retry in %ss" % (item.get("id"), detail, backoff),
-                  file=sys.stderr, flush=True)
-        return None, True
+        else:
+            stored["pushStatus"] = "pending"
+        stored["attempts"] = attempts
+        stored["lastError"] = str(detail)[:120]
+        stored["lastAttemptAt"] = now_iso()
+        stored["nextAttemptAt"] = datetime.fromtimestamp(
+            time.time() + backoff, timezone.utc).isoformat()
+        stored.pop("claimedAt", None)
+        stored.pop("claimId", None)
+        return backoff, True
     return None, False
 
 
-def process_due():
-    """Send scheduled announcements whose time came (background loop;
-    Render free tier sleeps when idle, overdue items fire on wake).
+def process_due(max_items=20):
+    """Send due announcements one claim at a time (background loop
+    and immediate-announce wake; Render free tier sleeps when idle,
+    overdue items fire on wake).
 
-    An item is marked "sent" ONLY after FCM confirms success. Due items
-    are first claimed atomically (see _claim_due) so two instances
-    cannot double-send; a claim older than SEND_CLAIM_STALE_S (crash
-    mid-send) is reclaimable. On FCM failure the item returns to
-    "scheduled" with attempts/lastError/nextAttemptAt (backoff capped
-    at 1 h) and is retried later instead of being silently lost.
-    The FCM call itself stays OUTSIDE transact(): no network I/O while
-    holding the state-row lock."""
-    due = transact(lambda data: _claim_due(data, time.time()))
-    for item in due:
-        sent, detail = send_fcm(item["title"], item["body"], item.get("id"))
-        transact(lambda data, item=item, sent=sent, detail=detail:
-                 _finalize_due(data, item, sent, detail))
+    A scheduled item is marked "sent" ONLY after FCM confirms; an
+    immediate item is published at once with pushStatus pending
+    and its push retries with backoff until FCM accepts (element
+    20 — previously it was marked sent before FCM and a failure
+    was silently lost). The FCM call stays OUTSIDE transact(): no
+    network I/O while holding the state-row lock. Returns the
+    number of items processed."""
+    claimant = uuid.uuid4().hex
+    processed = 0
+    while processed < max_items:
+        item = transact(
+            lambda data: _claim_one(data, time.time(), claimant))
+        if not item:
+            break
+        sent, detail = send_fcm(item["title"], item["body"],
+                                item.get("id"))
+        backoff = transact(
+            lambda data, item=item, sent=sent, detail=detail:
+            _finalize_due(data, item, sent, detail))
+        if not sent:
+            print("announcement %s FCM failed (%s), retry in %ss"
+                  % (item.get("id"), detail, backoff),
+                  file=sys.stderr, flush=True)
+        processed += 1
+    return processed
+
+
+def _scheduler_state():
+    """(announcements, last_prune_at) via one tiny projection
+    (element 20): the scheduler no longer reads the whole state
+    blob every 45 s (~1920 full reads/day of egress, and Neon
+    could never suspend)."""
+    _require_storage()
+    if _storage_mode() == "db":
+        def work(cur):
+            cur.execute(
+                "SELECT data->'announcements', "
+                "COALESCE((data->>'lastPruneAt')::double precision, 0) "
+                "FROM kv WHERE id=1")
+            row = cur.fetchone()
+            if row is None:
+                if 3 in _state_row_ids(cur):
+                    raise DbUnavailable("state_row_missing")
+                return [], 0.0
+            return row[0] or [], float(row[1] or 0)
+        return _db_retry(work)
+    data = _read_state_file()
+    return data["announcements"], float(data.get("lastPruneAt", 0) or 0)
+
+
+def _next_due_at(announcements, now):
+    dues = [due for due in
+            (_announcement_due_at(item, now)
+             for item in announcements if isinstance(item, dict))
+            if due is not None]
+    return min(dues) if dues else None
+
+
+_maintenance_retry_at = 0.0
+
+
+def _run_maintenance(now=None):
+    """Daily expiry prune (element 20): installs unseen for
+    EXPIRY_DAYS and booking-health rows older than 30 days are
+    removed whether or not the install cap was ever reached.
+    Stamps lastPruneAt in the same write; on failure nothing is
+    stamped and the scheduler backs off instead of hammering."""
+    now = time.time() if now is None else now
+
+    def mutate(data):
+        removed = _prune_expired(data, now)
+        cut = now - 30 * 86400
+        before_health = len(data["bookingHealth"])
+        data["bookingHealth"] = [
+            h for h in data["bookingHealth"]
+            if (_ts_of(h.get("at")) or 0) >= cut][-2000:]
+        data["lastPruneAt"] = now
+        return (removed, before_health - len(data["bookingHealth"])), True
+
+    removed, health_removed = transact(mutate, allow_shrink=True)
+    _forget_installs(removed)
+    if removed or health_removed:
+        print("maintenance: pruned %d expired installs, %d health rows"
+              % (len(removed), health_removed),
+              file=sys.stderr, flush=True)
+    return len(removed)
+
 
 def _scheduler_loop():
+    """Sleep until the next due announcement or maintenance run,
+    at most SCHEDULER_MAX_SLEEP_S (15 min) between tiny projection
+    checks — long enough for Neon to suspend between checks, short
+    enough that an item scheduled by a dying deploy-overlap
+    instance is at most ~15 min late. Local writes wake it at
+    once via _scheduler_wake. No periodic db_probe (element 20)."""
+    global _maintenance_retry_at
     while True:
-        time.sleep(45)
+        sleep_s = SCHEDULER_MAX_SLEEP_S
         try:
-            db_probe()
-        except Exception:
-            pass
-        try:
-            process_due()
-        except Exception:
-            pass
+            now = time.time()
+            announcements, last_prune = _scheduler_state()
+            next_due = _next_due_at(announcements, now)
+            if next_due is not None and next_due <= now:
+                process_due()
+                announcements, last_prune = _scheduler_state()
+                next_due = _next_due_at(announcements, time.time())
+            maintenance_at = max(last_prune + MAINTENANCE_INTERVAL_S,
+                                 _maintenance_retry_at)
+            if maintenance_at <= now:
+                try:
+                    _run_maintenance(now)
+                    maintenance_at = now + MAINTENANCE_INTERVAL_S
+                except Exception as exc:
+                    _maintenance_retry_at = now + 3600
+                    maintenance_at = _maintenance_retry_at
+                    print("maintenance failed:", type(exc).__name__,
+                          file=sys.stderr, flush=True)
+            wake_at = maintenance_at
+            if next_due is not None:
+                wake_at = min(wake_at, next_due)
+            sleep_s = min(SCHEDULER_MAX_SLEEP_S,
+                          max(1.0, wake_at - time.time()))
+        except Exception as exc:
+            print("scheduler check failed:", type(exc).__name__,
+                  file=sys.stderr, flush=True)
+            sleep_s = 60
+        _scheduler_wake.wait(timeout=sleep_s)
+        _scheduler_wake.clear()
+
+
+# Element 24: destination per push type, mirrored in the app's
+# Nav.pushDest. A background notification tap reaches the app
+# through its launcher with the data payload as extras; carrying
+# the destination (and a non-empty bell id) in the payload is
+# what lets it land on support/admin/announcements with a bell
+# item instead of home with none.
+FCM_DEST_BY_TYPE = {
+    "announcement": "announcements",
+    "support_reply": "support",
+    "support": "admin_support",
+    "admin_alert": "admin_support",
+}
+
+
+def fcm_payload(title, body_text, ann_id=None, topic=None,
+                typ="announcement", now=None):
+    """Pure FCM v1 message body (element 24). The bell id is
+    never empty: announcements/replies keep srv-<id> (the app
+    dedupes foreground, background-tap and app-open paths on
+    it); admin/support alerts, which have no announcement id,
+    get a type+timestamp id so each alert files its own bell
+    item instead of collapsing into one empty-id item."""
+    if ann_id:
+        bell_id = "srv-%s" % ann_id
+    else:
+        stamp = int(now if now is not None else time.time())
+        bell_id = "push-%s-%d" % (typ, stamp)
+    return {"message": {
+        "topic": topic or FCM_TOPIC,
+        "notification": {"title": title, "body": body_text},
+        "data": {"type": typ, "title": title, "body": body_text,
+                 "id": bell_id,
+                 "dest": FCM_DEST_BY_TYPE.get(typ, "announcements")},
+        "android": {"priority": "high"},
+    }}
 
 
 def send_fcm(title, body_text, ann_id=None, topic=None, typ="announcement"):
@@ -714,31 +1921,62 @@ def send_fcm(title, body_text, ann_id=None, topic=None, typ="announcement"):
     try:
         sa = json.loads(raw)
         token = fcm_access_token(sa)
-        payload = json.dumps({"message": {
-            "topic": topic or FCM_TOPIC,
-            "notification": {"title": title, "body": body_text},
-            "data": {"type": typ, "title": title, "body": body_text,
-                         "id": ("srv-%s" % ann_id) if ann_id else ""},
-            "android": {"priority": "high"},
-        }}).encode()
+        payload = json.dumps(
+            fcm_payload(title, body_text, ann_id, topic, typ)).encode()
         url = ("https://fcm.googleapis.com/v1/projects/"
                f"{sa['project_id']}/messages:send")
         req = urllib.request.Request(url, data=payload, method="POST")
         req.add_header("Authorization", "Bearer " + token)
         req.add_header("Content-Type", "application/json")
-        with urllib.request.urlopen(req, timeout=20) as resp:
+        with urllib.request.urlopen(req, timeout=FCM_TIMEOUT_S) as resp:
             resp.read()
         return True, "sent"
     except Exception as exc:  # never break announce on FCM failure
         return False, f"fcm_error: {type(exc).__name__}"
 
 
+def _reply_push_with_retry(reply_id, thread_hash, attempt=0):
+    """Generic wake-up to one conversation's topic (element 13),
+    sent after the admin already got their HTTP reply (element 15).
+    One bounded retry on FCM failure; the student's fetch-on-open
+    check remains the final fallback, so a lost push delays the
+    nudge, never the reply itself."""
+    sent, detail = send_fcm(
+        "رد على رسالة الدعم",
+        "وصلك رد من المطور. افتح قسم الدعم لقراءته.",
+        reply_id, "support-" + thread_hash, "support_reply")
+    if sent:
+        return True
+    print("support reply FCM failed (%s), attempt %d" % (detail, attempt),
+          file=sys.stderr, flush=True)
+    if attempt < SUPPORT_ALERT_RETRIES:
+        timer = threading.Timer(
+            SUPPORT_ALERT_RETRY_S,
+            lambda: _reply_push_with_retry(reply_id, thread_hash,
+                                           attempt + 1))
+        timer.daemon = True
+        timer.start()
+    return False
+
+
+def _reply_push_async(reply_id, thread_hash):
+    threading.Thread(target=_reply_push_with_retry,
+                     args=(reply_id, thread_hash), daemon=True).start()
+
+
 class Handler(BaseHTTPRequestHandler):
+    # Bounded socket waits (element 20): a slow-loris client that
+    # dribbles headers/body is cut at HTTP_TIMEOUT_S instead of
+    # holding a handler thread forever.
+    timeout = HTTP_TIMEOUT_S
+    protocol_version = "HTTP/1.1"
+
     def log_message(self, *args):
         pass
 
     def reply(self, code, obj, headers=None):
-        body = json.dumps(obj, ensure_ascii=False).encode()
+        body = b"" if code == 204 else json.dumps(
+            obj, ensure_ascii=False).encode()
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Access-Control-Allow-Origin", "*")
@@ -749,40 +1987,61 @@ class Handler(BaseHTTPRequestHandler):
         try:
             self.end_headers()
             self.wfile.write(body)
-        except (BrokenPipeError, ConnectionResetError):
-            pass
+            self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, TimeoutError,
+                OSError):
+            self.close_connection = True
 
     def read_json(self):
         try:
             length = int(self.headers.get("Content-Length", 0))
-            if length <= 0 or length > 65536:
+        except (TypeError, ValueError):
+            self.close_connection = True
+            return {}
+        if length < 0 or length > 65536:
+            # Never try to drain an unbounded body; close instead so
+            # leftover bytes cannot be parsed as the next request.
+            self.close_connection = True
+            return {}
+        if length == 0:
+            return {}
+        try:
+            raw = self.rfile.read(length)
+            if len(raw) < length:
+                self.close_connection = True
                 return {}
-            parsed = json.loads(self.rfile.read(length) or b"{}")
+            parsed = json.loads(raw or b"{}")
             return parsed if isinstance(parsed, dict) else {}
         except Exception:
+            self.close_connection = True
             return {}
 
     def client_ip(self):
-        """Real client IP behind Render's edge. Render sits behind
-        Cloudflare, which sets CF-Connecting-IP to the true client and
-        rejects client-supplied values for it; X-Forwarded-For is
-        append-only, so its left entries are client-forgeable and only
-        the last (proxy-appended) entry is trustworthy as a fallback.
-        Assumes Render is the sole ingress (true for this deployment)."""
-        for header in ("CF-Connecting-IP", "True-Client-IP"):
-            value = (self.headers.get(header) or "").strip()
-            try:
-                return str(ipaddress.ip_address(value))
-            except ValueError:
-                pass
-        xff = self.headers.get("X-Forwarded-For") or ""
-        entries = [e.strip() for e in xff.split(",") if e.strip()]
-        if entries:
-            try:
-                return str(ipaddress.ip_address(entries[-1]))
-            except ValueError:
-                pass
-        return self.client_address[0]
+        """Real client IP behind Render's edge (verified element 18
+        against Render's own docs: all public web-service traffic
+        passes through Cloudflare + Render's load balancers, the app
+        sees a proxy socket address, and Cloudflare adds
+        CF-Connecting-IP with the true client — a client-supplied
+        CF-Connecting-IP is rejected at the edge with HTTP 403
+        (Cloudflare error 1000), never forwarded).
+
+        Only CF-Connecting-IP is trusted. True-Client-IP was removed:
+        it duplicates CF-Connecting-IP where the edge sets it and is
+        a plain forgeable header where it does not. X-Forwarded-For
+        is append-only — left entries are client-forgeable and the
+        last entry is the Cloudflare egress address shared by many
+        clients, so keying limits on it either trusts the client or
+        buckets strangers together. Without CF-Connecting-IP (local
+        dev, Render private network, health checks) the socket peer
+        is the identity. Assumes Render's edge is the sole public
+        ingress, true for this deployment; the raised residence-sized
+        limits + never-reject-correct admin auth bound the damage if
+        that assumption ever breaks."""
+        value = (self.headers.get("CF-Connecting-IP") or "").strip()
+        try:
+            return str(ipaddress.ip_address(value))
+        except ValueError:
+            return self.client_address[0]
 
     def admin_ok(self):
         given = self.headers.get("X-Admin-Password", "")
@@ -800,39 +2059,48 @@ class Handler(BaseHTTPRequestHandler):
 
     def admin_guard(self):
         """True if the admin password is correct; otherwise replies
-        401 (or 429 while this IP is locked out) and returns False.
-        ADMIN_MAX_FAILURES failures inside the window lock the IP for
-        ADMIN_LOCKOUT_S — even a correct password is refused until it
-        expires, but only from that IP, so an attacker cannot lock the
-        admin out from elsewhere. Failures are logged (never the
-        password) so guessing is visible in Render logs."""
+        401 after a fixed delay and returns False (element 18).
+
+        The correct password is checked FIRST and is never refused —
+        no lockout exists to refuse it with, so a stale saved password
+        in the owner's app or a guessing CGNAT neighbour can no longer
+        imprison the owner, and the correct path touches no counter or
+        DB. A wrong password is recorded in the persistent global
+        counter (distributed/concurrent guessing shares one ceiling
+        and one alert, surviving Render sleep) and answered only after
+        its globally-spaced fixed delay. Failures are logged (never
+        the password) so guessing is visible in Render logs."""
         ip = self.client_ip()
-        now = time.time()
-        with _guard_lock:
-            entry = _admin_failures.get(ip)
-            locked_until = entry[1] if entry else 0
-        if locked_until > now:
-            retry = int(locked_until - now) + 1
-            self.reply(429, {"error": "too_many_attempts",
-                             "retryAfter": retry},
-                       {"Retry-After": retry})
-            return False
         if self.admin_ok():
             with _guard_lock:
                 _admin_failures.pop(ip, None)
             return True
+        now = time.time()
         with _guard_lock:
-            dq, _ = _admin_failures.get(ip, (deque(), 0))
+            dq = _admin_failures.setdefault(ip, deque())
             cut = now - ADMIN_FAILURE_WINDOW_S
             while dq and dq[0] < cut:
                 dq.popleft()
             dq.append(now)
-            locked = now + ADMIN_LOCKOUT_S if len(dq) >= ADMIN_MAX_FAILURES else 0
-            _admin_failures[ip] = [dq, locked]
-            count = len(dq)
-        print("admin auth failure ip=%s count=%d%s" % (
-            ip, count, " LOCKED" if locked else ""),
-            file=sys.stderr, flush=True)
+            ip_count = len(dq)
+        global_count, delay, alert = _record_admin_failure(now)
+        print("admin auth failure ip=%s ip_count=%d global_count=%d" % (
+            ip, ip_count, global_count), file=sys.stderr, flush=True)
+        if alert:
+            # Off-thread with retry + claim release (element 20):
+            # the 401 delay is the throttle, FCM latency must not
+            # add to it, and a failed push must not eat the alert.
+            alert_count, alert_claim = alert
+            _push_alert_async(
+                "تنبيه محاولات دخول المسؤول",
+                "سُجلت %d محاولة خاطئة لكلمة سر المسؤول في آخر "
+                "ساعة. كلمتك الصحيحة ما زالت تعمل دائما؛ تحقق "
+                "أنها ليست محاولة تخمين." % alert_count,
+                None, alert_claim, "admin_alert",
+                release=lambda claim=alert_claim:
+                _release_admin_alert_claim(claim))
+        if delay > 0:
+            time.sleep(delay)
         self.reply(401, {"error": "unauthorized"})
         return False
 
@@ -844,7 +2112,12 @@ class Handler(BaseHTTPRequestHandler):
             self._do_get()
         except DbUnavailable:
             self.reply(503, {"error": "db_unavailable"})
-        except Exception:
+        except Exception as exc:
+            # Programming errors surface as 500 (element 20), logged
+            # by type only — never masked as db_unavailable, never
+            # leaked to the client.
+            print("handler error:", type(exc).__name__,
+                  file=sys.stderr, flush=True)
             self.reply(500, {"error": "internal"})
 
     def do_POST(self):
@@ -852,18 +2125,38 @@ class Handler(BaseHTTPRequestHandler):
             self._do_post()
         except DbUnavailable:
             self.reply(503, {"error": "db_unavailable"})
-        except Exception:
+        except Exception as exc:
+            print("handler error:", type(exc).__name__,
+                  file=sys.stderr, flush=True)
             self.reply(500, {"error": "internal"})
 
     def _do_get(self):
         path = urllib.parse.urlparse(self.path).path
         if path in ("/", "/health"):
-            return self.reply(200, {"ok": True, "service": "university-meals",
-                                    "fcm": bool(os.environ.get(
-                                        "FIREBASE_SERVICE_ACCOUNT_JSON")),
-                                    "db": bool(DATABASE_URL),
-                                    "dbOk": _db_status["ok"],
-                                    "dbError": _db_status.get("error")})
+            # Public health leaks nothing (element 20): no DB/FCM
+            # configuration, no error strings. It reports process
+            # liveness only — except unconfigured storage, which is
+            # a deployment error that must fail loudly (503) rather
+            # than silently write to an ephemeral file. A transient
+            # Neon outage stays 200 so Render does not restart-loop
+            # the process; detail lives behind admin auth below.
+            if _storage_mode() == "unconfigured":
+                return self.reply(503, {"ok": False,
+                                        "service": "university-meals"})
+            return self.reply(200, {"ok": True,
+                                    "service": "university-meals"})
+        if path == "/admin/health":
+            if not self.admin_guard():
+                return
+            if time.time() - _db_status["at"] > 60:
+                db_probe()
+            return self.reply(200, {
+                "ok": _storage_mode() != "unconfigured",
+                "storage": _storage_mode(),
+                "dbOk": _db_status["ok"],
+                "dbError": _db_status.get("error"),
+                "fcm": bool(os.environ.get(
+                    "FIREBASE_SERVICE_ACCOUNT_JSON"))})
         if path in ("/announcements", "/banner") and not _ip_allow(
                 "public_get", self.client_ip(), PUBLIC_GET_PER_IP_MIN, 60):
             # App treats a failed fetch as "keep cached copy", so a 429
@@ -871,21 +2164,21 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(429, {"error": "rate_limited"},
                               {"Retry-After": 60})
         if path == "/announcements":
-            if True:
-                items = [a for a in load_cached()["announcements"]
-                         if a.get("status") == "sent"][-20:][::-1]
+            items = [a for a in load_section(
+                        "announcements", PUBLIC_SECTION_CACHE_S)
+                     if isinstance(a, dict)
+                     and a.get("status") == "sent"][-20:][::-1]
             return self.reply(200, {"announcements": items})
         if path == "/admin/announcements":
             if not self.admin_guard():
                 return
-            if True:
-                items = load_cached()["announcements"][::-1]
+            items = load_section(
+                "announcements", ADMIN_SECTION_CACHE_S)[::-1]
             return self.reply(200, {"announcements": items})
         if path == "/banner":
             wilaya = urllib.parse.parse_qs(
                 urllib.parse.urlparse(self.path).query).get("wilaya", [""])[0]
-            if True:
-                b = load_cached().get("banner") or {}
+            b = load_section("banner", PUBLIC_SECTION_CACHE_S) or {}
             target = str(b.get("wilaya", "") or "")
             show = bool(b.get("on") and b.get("text")
                         and (not target or target == str(wilaya)))
@@ -895,25 +2188,67 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/admin/banner":
             if not self.admin_guard():
                 return
-            if True:
-                b = load_cached().get("banner") or {}
+            b = load_section("banner", ADMIN_SECTION_CACHE_S) or {}
             return self.reply(200, {"banner": b})
         if path == "/admin/support":
             if not self.admin_guard():
                 return
-            # Fresh load, not the 20s cache: the admin opens the inbox
-            # because a push just arrived, possibly written by the other
-            # instance during a deploy overlap. Admin-only, low volume.
-            data = load()
-            items = data["supportMessages"][::-1]  # newest first
-            return self.reply(200, {"messages": items,
-                                    "unread": _support_unread(data)})
+            # Fresh projected load, not a cache: the admin opens
+            # the inbox because a push just arrived, possibly
+            # written by the other instance during a deploy overlap.
+            # Only the support section crosses the wire (element 20).
+            messages = load_section("supportMessages")
+            # Newest activity first; the thread hash never leaves the
+            # server (canReply is all the admin UI needs). Element 15
+            # pagination: ?limit=&offset= with a count cap AND an
+            # encoded-byte budget, so a flooded inbox returns an
+            # explicit first page (hasMore/nextOffset) instead of one
+            # huge reply the client silently truncated into an empty
+            # inbox. A single oversized thread is returned whole as a
+            # page of one — never cut mid-message.
+            query = urllib.parse.parse_qs(
+                urllib.parse.urlparse(self.path).query)
+            limit = _safe_int(query.get("limit", [""])[0],
+                              1, SUPPORT_PAGE_MAX) \
+                if query.get("limit") else SUPPORT_PAGE_DEFAULT
+            offset = _safe_int(query.get("offset", [""])[0], 0, 10 ** 6)
+            ordered = sorted(
+                messages,
+                key=lambda m: str(m.get("lastAt") or m.get("at") or ""),
+                reverse=True)
+            items = []
+            size = 0
+            for msg in ordered[offset:offset + limit]:
+                view = _support_admin_view(msg)
+                encoded = len(json.dumps(
+                    view, ensure_ascii=False).encode("utf-8"))
+                if items and size + encoded > SUPPORT_PAGE_BYTES:
+                    break
+                items.append(view)
+                size += encoded
+            next_offset = offset + len(items)
+            has_more = next_offset < len(ordered)
+            return self.reply(200, {
+                "messages": items,
+                "unread": sum(1 for m in messages
+                              if not m.get("read")),
+                "total": len(ordered),
+                "offset": offset,
+                "limit": limit,
+                "returned": len(items),
+                "hasMore": has_more,
+                "nextOffset": next_offset if has_more else None})
         if path == "/stats":
             if not self.admin_guard():
                 return
             data = load_cached()
-            installs = data["installs"].values()
-            today = now_iso()[:10]
+            expiry_cut = time.time() - EXPIRY_DAYS * 86400
+            installs = [inst for inst in data["installs"].values()
+                        if isinstance(inst, dict)
+                        and (_ts_of(inst.get("lastSeen")
+                                    or inst.get("firstSeen")) or 0)
+                        >= expiry_cut]
+            today = datetime.now(ALGIERS).date()
             week_ago = time.time() - 7 * 86400
             versions, wilayas, residences_raw = {}, {}, {}
             active_today = active_week = 0
@@ -924,7 +2259,7 @@ class Handler(BaseHTTPRequestHandler):
                 res = str(inst.get("residence", "") or "").strip()
                 if res:
                     residences_raw[res] = residences_raw.get(res, 0) + 1
-                if inst.get("lastSeen", "")[:10] == today:
+                if _algiers_date(inst.get("lastSeen", "")) == today:
                     active_today += 1
                 try:
                     seen = datetime.fromisoformat(inst["lastSeen"]).timestamp()
@@ -979,12 +2314,18 @@ class Handler(BaseHTTPRequestHandler):
                     other_res += n
             if other_res:
                 residences["أخرى"] = other_res
+            # Element 26: installs with no residence yet are an
+            # explicit row, so residence counts sum to the total
+            # instead of percentages silently missing them.
+            unknown_res = len(installs) - sum(residences_raw.values())
+            if unknown_res > 0:
+                residences["غير معروفة بعد"] = unknown_res
             return self.reply(200, {
                 "bookingHealth": {"today": hsum(1), "week": hsum(7),
                                   "lastErrors": [{"error": k, "count": v}
                                                  for k, v in last_errors]},
                 "banner": data.get("banner"),
-                "totalInstalls": len(data["installs"]),
+                "totalInstalls": len(installs),
                 "activeToday": active_today,
                 "activeWeek": active_week,
                 "versions": versions,
@@ -1008,46 +2349,128 @@ class Handler(BaseHTTPRequestHandler):
             if not _ip_allow("public_post", ip, PUBLIC_POST_PER_IP_MIN, 60):
                 return self.reply(200, {"ok": True, "stored": False})
             now = time.time()
+            ts_iso = datetime.fromtimestamp(now, timezone.utc).isoformat()
+            updates = {}
+            if body.get("version"):
+                updates["version"] = str(body["version"])[:20]
+            wilaya = str(body.get("wilaya", "")).strip()
+            if wilaya.isdigit() and 1 <= int(wilaya) <= 58:
+                updates["wilaya"] = wilaya
+            if body.get("residence"):
+                updates["residence"] = str(
+                    body["residence"]).strip()[:120]
+            # Ping-skip (element 20): a known install pinging with
+            # unchanged fields and a recent lastSeen needs no DB
+            # round-trip at all — stats freshness within hours is
+            # plenty, and this was the server's most frequent
+            # full-blob read+write. The token bucket still sheds
+            # hammering. Cache entries expire in INSTALL_CACHE_TTL_S
+            # so a delete on another instance is honoured promptly.
+            cached = _install_cache_get(install_id)
+            if cached is not None:
+                seen = _ts_of(cached.get("lastSeen")) or 0
+                if (0 <= now - seen < PING_SKIP_MAX_AGE_S
+                        and all(cached.get(k) == v
+                                for k, v in updates.items())):
+                    stored = _take_ping_token(install_id)
+                    return self.reply(200, {"ok": True,
+                                            "stored": stored})
+            # Changed known ping in DB mode: partial JSONB update,
+            # no blob egress. Unknown installs fall through to the
+            # full register transaction below.
+            if (_storage_mode() == "db"
+                    and _ping_tokens_available(install_id, now) >= 1):
+                pinged = _ping_known_db(
+                    install_id, dict(updates, lastSeen=ts_iso))
+                if pinged is not None:
+                    _take_ping_token(install_id)
+                    _install_cache_put(install_id, pinged[0])
+                    return self.reply(200, {"ok": True,
+                                            "stored": True})
 
             def mutate(data):
+                # Pure mutator (element 20): guard counters are
+                # recorded by the caller after commit, so an
+                # ambiguous-commit re-run cannot double-count.
                 inst = data["installs"].get(install_id)
+                if not isinstance(inst, dict):
+                    inst = None
+                alert = None
+                evicted = []
+                if inst is not None and inst.get("firstSeen") == ts_iso:
+                    # Our own first attempt committed but the reply
+                    # was lost: this is still a new install, and an
+                    # alert claim stamped then is still owed.
+                    hourly = _global_new_last_hour(data, now)
+                    if (hourly >= GLOBAL_NEW_ALERT_PER_HOUR
+                            and float(data.get(
+                                "lastNewInstallAlertAt", 0) or 0) == now):
+                        alert = hourly
+                    return (True, alert, True, evicted,
+                            dict(inst)), False
                 if inst is None:
                     # New install: the only path that grows state, so it
-                    # is the only IP-gated one. Shed = 200 stored:false;
-                    # the app marks itself registered and later pings
-                    # land here again until a window opens. The gating
-                    # reads the locked state, so two instances cannot
-                    # both slip a new install past the same limit check
+                    # is the only IP-gated one — at residence/CGNAT-sized
+                    # ceilings (element 18), so a shared address stops
+                    # only machine-speed minting, never the 31st student.
+                    # Shed = 200 stored:false; the app marks itself
+                    # registered and later pings land here again until a
+                    # window opens. The gating reads the locked state, so
+                    # two instances cannot both slip past the same check
                     # on stale copies (per-IP windows stay per-process).
-                    if len(data["installs"]) >= MAX_INSTALLS:
-                        _prune_expired(data, now)
-                    if len(data["installs"]) >= MAX_INSTALLS:
-                        return False, False
-                    if _global_new_last_hour(data, now) >= GLOBAL_NEW_PER_HOUR:
-                        return False, False
-                    if (_ip_count("ip_new", ip, 3600, now) >= IP_NEW_PER_HOUR
+                    if (_ip_count("ip_new", ip, 3600, now)
+                            >= IP_NEW_PER_HOUR
                             or _ip_count("ip_new", ip, 86400, now)
                             >= IP_NEW_PER_DAY):
-                        return False, False
-                    _ip_record("ip_new", ip, now)
-                    inst = {"firstSeen": now_iso()}
+                        return (False, None, False, evicted,
+                                None), False
+                    # Global hourly figure alerts, never blocks: one
+                    # attacker must not hold a national kill switch over
+                    # registration. Counted before eviction so cap churn
+                    # cannot undercount it; claim under the state lock
+                    # so two instances cannot both push; push after reply.
+                    hourly = _global_new_last_hour(data, now) + 1
+                    # Cap never refuses: evict expired/LRU (fake installs
+                    # kept alive by pinging churn out, element 18).
+                    evicted = _make_room_for_install(data, now)
+                    if (hourly >= GLOBAL_NEW_ALERT_PER_HOUR
+                            and now - float(
+                                data.get("lastNewInstallAlertAt", 0) or 0)
+                            >= NEW_INSTALL_ALERT_COOLDOWN_S):
+                        data["lastNewInstallAlertAt"] = now
+                        alert = hourly
+                    inst = {"firstSeen": ts_iso}
                     data["installs"][install_id] = inst
-                elif not _take_ping_token(install_id):
+                    is_new = True
+                elif _ping_tokens_available(install_id, now) < 1:
                     # Known install hammering: shed this write, never
                     # IP-limit it (residence NAT is shared by design).
-                    return False, False
-                inst["lastSeen"] = now_iso()
-                if body.get("version"):
-                    inst["version"] = str(body["version"])[:20]
-                wilaya = str(body.get("wilaya", "")).strip()
-                if wilaya.isdigit() and 1 <= int(wilaya) <= 58:
-                    inst["wilaya"] = wilaya
-                if body.get("residence"):
-                    inst["residence"] = str(body["residence"]).strip()[:120]
-                return True, True
+                    return (False, None, False, evicted, None), False
+                else:
+                    is_new = False
+                inst["lastSeen"] = ts_iso
+                inst.update(updates)
+                return (True, alert, is_new, evicted,
+                        dict(inst)), True
 
-            stored = transact(mutate)
-            return self.reply(200, {"ok": True, "stored": stored})
+            stored, alert, is_new, evicted, fields = transact(
+                mutate, allow_shrink=True)
+            if is_new and stored:
+                _ip_record("ip_new", ip, now)
+            elif stored:
+                _take_ping_token(install_id)
+            _forget_installs(evicted)
+            if stored and fields:
+                _install_cache_put(install_id, fields)
+            self.reply(200, {"ok": True, "stored": stored})
+            if alert:
+                _push_alert_async(
+                    "تنبيه تثبيتات جديدة",
+                    "وصلت التثبيتات الجديدة إلى %d في آخر ساعة. "
+                    "لم يُحجب أي طالب؛ تحقق إن كان انتشارا حقيقيا "
+                    "أو إغراقا." % alert,
+                    "lastNewInstallAlertAt", now)
+            return
         if path == "/admin/delete-install":
             if not self.admin_guard():
                 return
@@ -1056,8 +2479,10 @@ class Handler(BaseHTTPRequestHandler):
                     str(body.get("installId", "")), None)
                 return bool(existed), bool(existed)
 
-            return self.reply(200, {"ok": True,
-                                    "deleted": transact(mutate)})
+            deleted = transact(mutate)
+            if deleted:
+                _forget_installs([str(body.get("installId", ""))])
+            return self.reply(200, {"ok": True, "deleted": deleted})
         if path == "/admin/delete-announcement":
             if not self.admin_guard():
                 return
@@ -1091,12 +2516,58 @@ class Handler(BaseHTTPRequestHandler):
             # and only distinct identified installs can raise an alert.
             install_id = str(body.get("installId", ""))
             now = time.time()
+            row_at = datetime.fromtimestamp(
+                now, timezone.utc).isoformat()
+            wilaya = str(body.get("wilaya", "")).strip()
+            row = {
+                "at": row_at, "outcome": outcome,
+                "booked": _safe_int(body.get("booked"), 0, 99),
+                "gaps": _safe_int(body.get("gaps"), 0, 99),
+                "error": error,
+                "wilaya": wilaya if (wilaya.isdigit()
+                                     and 1 <= int(wilaya) <= 58) else "",
+                "version": str(body.get("version", ""))[:20]}
+
+            def alert_owed(data):
+                """Distinct-failure alert claim (element 20): stamp
+                the cooldown under the lock, but recognise our own
+                stamp on an ambiguous-commit re-run so the push is
+                still owed exactly once; a failed push releases the
+                claim (see _push_alert) instead of eating it."""
+                distinct = {h["install"] for h in data["bookingHealth"]
+                            if isinstance(h, dict) and h.get("install")
+                            and h.get("outcome") == "fail"
+                            and h.get("error") != "auth"
+                            and (_ts_of(h.get("at")) or 0) >= now - 3600}
+                if len(distinct) < ALERT_DISTINCT_FAILS:
+                    return None, False
+                last = float(data.get("lastAdminAlertAt", 0) or 0)
+                if last == now:
+                    return len(distinct), False
+                if now - last >= ALERT_COOLDOWN_S:
+                    data["lastAdminAlertAt"] = now
+                    return len(distinct), True
+                return None, False
 
             def mutate(data):
-                alert = None
+                # Pure mutator (element 20): the anon IP counter is
+                # recorded by the caller after commit.
+                # Cleanup first and persist it even if this report
+                # is then shed: expired health rows must not wait
+                # for the next accepted report to disappear.
+                cut = now - 30 * 86400
+                before = len(data["bookingHealth"])
+                data["bookingHealth"] = [
+                    h for h in data["bookingHealth"]
+                    if isinstance(h, dict)
+                    and (_ts_of(h.get("at")) or 0) >= cut][-2000:]
+                cleanup = len(data["bookingHealth"]) != before
                 inst = (data["installs"].get(install_id)
                         if INSTALL_ID_RE.match(install_id) else None)
-                seen = (_ts_of(inst.get("lastSeen") or inst.get("firstSeen"))
+                if not isinstance(inst, dict):
+                    inst = None
+                seen = (_ts_of(inst.get("lastSeen")
+                               or inst.get("firstSeen"))
                         if inst else None)
                 identified = bool(inst and seen
                                   and now - seen <= ACTIVE_DAYS * 86400)
@@ -1105,65 +2576,74 @@ class Handler(BaseHTTPRequestHandler):
                     mine = [h for h in data["bookingHealth"]
                             if h.get("install") == ihash
                             and (_ts_of(h.get("at")) or 0) >= now - 3600]
-                    if len(mine) >= REPORTS_PER_INSTALL_HOUR:
-                        return (False, None), False
-                    if any(h.get("outcome") == outcome
-                           and now - (_ts_of(h.get("at")) or 0)
-                           < REPORT_DEDUPE_S for h in mine):
-                        return (False, None), False
-                elif not _ip_allow("anon_report", ip,
-                                   ANON_REPORTS_PER_IP_HOUR, 3600):
-                    return (False, None), False
-                wilaya = str(body.get("wilaya", "")).strip()
-                row = {
-                    "at": now_iso(), "outcome": outcome,
-                    "booked": _safe_int(body.get("booked"), 0, 99),
-                    "gaps": _safe_int(body.get("gaps"), 0, 99),
-                    "error": error,
-                    "wilaya": wilaya if (wilaya.isdigit()
-                                         and 1 <= int(wilaya) <= 58) else "",
-                    "version": str(body.get("version", ""))[:20]}
-                if ihash:
-                    row["install"] = ihash
+                    exact = any(h.get("at") == row_at for h in mine)
+                    if exact or len(mine) >= REPORTS_PER_INSTALL_HOUR or any(
+                            h.get("outcome") == outcome
+                            and now - (_ts_of(h.get("at")) or 0)
+                            < REPORT_DEDUPE_S for h in mine):
+                        alert = None
+                        dirty = cleanup
+                        if outcome == "fail" and error != "auth":
+                            alert, claimed = alert_owed(data)
+                            dirty = dirty or claimed
+                        return (exact, alert, False), dirty
                 else:
-                    row["anon"] = True
-                data["bookingHealth"].append(row)
-                cut = now - 30 * 86400
-                data["bookingHealth"] = [
-                    h for h in data["bookingHealth"]
-                    if (_ts_of(h.get("at")) or 0) >= cut][-2000:]
+                    # Exact-row duplicate = our ambiguous-commit
+                    # re-run (row_at is fixed per request); a real
+                    # second report has a different timestamp.
+                    if any(h.get("anon") and h.get("at") == row_at
+                           and h.get("outcome") == outcome
+                           and h.get("error") == error
+                           for h in data["bookingHealth"]):
+                        return (True, None, False), cleanup
+                    if (_ip_count("anon_report", ip, 3600, now)
+                            >= ANON_REPORTS_PER_IP_HOUR):
+                        return (False, None, False), cleanup
+                stored_row = dict(row)
+                if ihash:
+                    stored_row["install"] = ihash
+                else:
+                    stored_row["anon"] = True
+                data["bookingHealth"].append(stored_row)
+                data["bookingHealth"] = data["bookingHealth"][-2000:]
+                alert = None
                 if identified and outcome == "fail" and error != "auth":
-                    distinct = {h["install"] for h in data["bookingHealth"]
-                                if h.get("install")
-                                and h.get("outcome") == "fail"
-                                and h.get("error") != "auth"
-                                and (_ts_of(h.get("at")) or 0) >= now - 3600}
-                    if (len(distinct) >= ALERT_DISTINCT_FAILS
-                            and now - float(data.get("lastAdminAlertAt", 0)
-                                            or 0) >= ALERT_COOLDOWN_S):
-                        data["lastAdminAlertAt"] = now
-                        alert = len(distinct)
-                return (True, alert), True
+                    alert, _claimed = alert_owed(data)
+                return (True, alert, not identified), True
 
-            stored, alert = transact(mutate)
+            stored, alert, anon_stored = transact(mutate)
+            if anon_stored and stored:
+                _ip_record("anon_report", ip, now)
+            # Reply first, push async (element 20): FCM latency
+            # never delays the student's report acknowledgement.
+            self.reply(200, {"ok": True, "stored": stored})
             if alert:
-                send_fcm("تنبيه فشل الحجز",
-                         f"فشل الحجز عند {alert} تثبيتات مختلفة في آخر ساعة. "
-                         "تحقق من صحة الحجز.",
-                         None, ADMIN_TOPIC, "admin_alert")
-            return self.reply(200, {"ok": True, "stored": stored})
+                _push_alert_async(
+                    "تنبيه فشل الحجز",
+                    "فشل الحجز عند %d تثبيتات مختلفة في آخر ساعة. "
+                    "تحقق من صحة الحجز." % alert,
+                    "lastAdminAlertAt", now)
+            return
         if path == "/admin/banner":
             if not self.admin_guard():
                 return
             text = str(body.get("text", "")).strip()[:300]
             on = bool(body.get("on")) and bool(text)
+            raw_w = str(body.get("wilaya", ""))
+            raw_w = raw_w.translate(str.maketrans("٠١٢٣٤٥٦٧٨٩", "0123456789"))
+            digits = "".join(c for c in raw_w if c.isdigit())[:2]
+            # Element 22: an invalid wilaya (0, 59-99) used to be
+            # stored and silently targeted nobody; reject it. The
+            # canonical form drops a leading zero so "05" matches
+            # the "5" students report.
+            if digits and not (1 <= int(digits) <= 58):
+                return self.reply(400, {"error": "bad_wilaya"})
+            wilaya = str(int(digits)) if digits else ""
+            banner_id = int(time.time() * 1000)
             def mutate(data):
-                raw_w = str(body.get("wilaya", ""))
-                raw_w = raw_w.translate(str.maketrans("٠١٢٣٤٥٦٧٨٩", "0123456789"))
-                digits = "".join(c for c in raw_w if c.isdigit())[:2]
                 data["banner"] = {"on": on, "text": text,
-                                  "wilaya": digits,
-                                  "id": int(time.time() * 1000)}
+                                  "wilaya": wilaya,
+                                  "id": banner_id}
                 return dict(data["banner"]), True
 
             return self.reply(200, {"ok": True,
@@ -1186,11 +2666,19 @@ class Handler(BaseHTTPRequestHandler):
             if when and when.timestamp() > time.time() + MAX_SEND_AT_AHEAD_S:
                 return self.reply(400, {"error": "bad_send_at"})
             scheduled = bool(when and when > datetime.now(timezone.utc))
+            # Immediate items are published at once (visible in the
+            # app list) with pushStatus pending (element 20): the
+            # scheduler pushes and retries with backoff until FCM
+            # accepts, instead of the old mark-sent-then-push where
+            # an FCM failure silently lost the notification.
             item = {"id": int(time.time() * 1000), "title": title,
                     "body": text, "at": now_iso(),
-                    "status": "scheduled" if scheduled else "sent"}
+                    "status": "scheduled" if scheduled else "sent",
+                    "pushStatus": "pending"}
             if scheduled:
                 item["sendAt"] = when.isoformat()
+            else:
+                item["nextAttemptAt"] = now_iso()
             def mutate(data):
                 # Dedupe by id: if a first attempt committed but the
                 # connection died before we learned of it, _db_retry
@@ -1202,20 +2690,25 @@ class Handler(BaseHTTPRequestHandler):
                     if str(existing.get("id")) == str(item["id"]):
                         if (existing.get("title") == item["title"]
                                 and existing.get("body") == item["body"]):
-                            return None, False
+                            return dict(existing), False
                         item["id"] += 1
                 data["announcements"].append(item)
                 data["announcements"] = data["announcements"][-50:]
-                return None, True
+                return dict(item), True
 
-            transact(mutate)
+            stored_item = transact(mutate)
+            _wake_scheduler()
             if scheduled:
                 return self.reply(200, {"ok": True, "scheduled": True,
-                                        "fcmSent": False, "detail": "scheduled",
-                                        "announcement": item})
-            sent, detail = send_fcm(title, text, item["id"])
-            return self.reply(200, {"ok": True, "fcmSent": sent, "detail": detail,
-                                    "announcement": item})
+                                        "fcmSent": False,
+                                        "detail": "scheduled",
+                                        "announcement": stored_item})
+            # Queued, not yet pushed: the reply never waits on FCM
+            # (element 20); pushStatus in the admin list shows the
+            # outcome, and failures retry automatically.
+            return self.reply(200, {"ok": True, "scheduled": False,
+                                    "fcmSent": False, "detail": "queued",
+                                    "announcement": stored_item})
         if path == "/support":
             # Student support message (element 10). Identity is opt-in
             # per message: name/matricule are stored only when the
@@ -1224,6 +2717,14 @@ class Handler(BaseHTTPRequestHandler):
             # is the default and stores no identity keys at all. No
             # installId is accepted here, so an anonymous message cannot
             # be linked to the anonymous install record.
+            # Element 13: threadId is a random conversation secret the
+            # app generated and keeps on the phone; only its hash is
+            # stored. A known hash means this is a follow-up in that
+            # conversation (identity fields are then ignored, so an
+            # anonymous thread can never be de-anonymised by a later
+            # send); an unknown hash opens a new conversation. A
+            # malformed threadId is dropped, never stored raw: the
+            # message still lands, just without a reply channel.
             text = _clean_support_text(body.get("text"))
             if not text:
                 return self.reply(400, {"error": "text_required"})
@@ -1237,6 +2738,9 @@ class Handler(BaseHTTPRequestHandler):
             item = {"id": client_id if INSTALL_ID_RE.match(client_id)
                     else uuid.uuid4().hex,
                     "text": text, "at": now_iso(), "read": False}
+            secret = str(body.get("threadId", ""))
+            if THREAD_SECRET_RE.match(secret):
+                item["threadHash"] = _thread_hash(secret)
             name = _clean_support_line(body.get("name"), 120)
             if name:
                 item["name"] = name
@@ -1248,24 +2752,92 @@ class Handler(BaseHTTPRequestHandler):
             version = _clean_support_line(body.get("version"), 20)
             if version:
                 item["version"] = version
-            status, alert = transact(
-                lambda data: _support_add(data, item, time.time()))
+            claim_at = time.time()
+            status, alert, root_id = transact(
+                lambda data: _support_add(data, item, claim_at))
             if status == "rate":
                 return self.reply(429, {"error": "rate_limited"},
                                   {"Retry-After": 3600})
             if status == "inbox_full":
                 return self.reply(429, {"error": "inbox_full"},
                                   {"Retry-After": 3600})
+            if status == "thread_full":
+                return self.reply(429, {"error": "thread_full"},
+                                  {"Retry-After": 3600})
+            # Element 15: answer the student FIRST, push after. A
+            # slow/failing FCM used to hold this reply hostage, so a
+            # stored message looked like a failed send and the retry
+            # (fresh UUID) duplicated it. Generic body only: the
+            # student's text/identity never travels through FCM.
+            self.reply(200, {"ok": True, "stored": True,
+                             "duplicate": status == "duplicate",
+                             "followup": status == "followup",
+                             "id": root_id})
             if alert:
-                # Generic body only: the student's text/identity never
-                # travels through FCM, it waits in the admin inbox.
-                send_fcm("رسالة دعم جديدة",
-                         "رسائل دعم غير مقروءة: %d. "
-                         "افتح قسم المسؤول لقراءتها." % alert,
-                         None, ADMIN_TOPIC, "support")
-            return self.reply(200, {"ok": True, "stored": True,
-                                    "duplicate": status == "duplicate",
-                                    "id": item["id"]})
+                _support_alert_push_async(alert, claim_at)
+            return
+        if path == "/support/replies":
+            # Element 13: the phone presents the conversation secrets
+            # it holds (POST body, never a URL, so secrets stay out of
+            # logs) and reads back exactly those conversations. A
+            # wrong/guessed secret matches nothing and the reply is an
+            # empty list — no oracle for whether a conversation
+            # exists. No identity, no installId, nothing to link.
+            secrets = body.get("threads")
+            if not isinstance(secrets, list):
+                return self.reply(400, {"error": "threads_required"})
+            if not _ip_allow("support_fetch", self.client_ip(),
+                             SUPPORT_FETCH_PER_IP_HOUR, 3600):
+                return self.reply(429, {"error": "rate_limited"},
+                                  {"Retry-After": 3600})
+            hashes = {_thread_hash(s) for s in secrets
+                      [:SUPPORT_MAX_THREADS_FETCH]
+                      if isinstance(s, str) and THREAD_SECRET_RE.match(s)}
+            conversations = []
+            if hashes:
+                for msg in load_support_threads(hashes):
+                    conversations.append(_support_student_view(msg))
+                conversations.sort(
+                    key=lambda c: str(c.get("at") or ""), reverse=True)
+            return self.reply(200, {"conversations": conversations})
+        if path == "/admin/support/reply":
+            # Element 13: the developer answers one conversation. The
+            # student is reached through their secret's hash — the
+            # admin never sees the secret or (for anonymous threads)
+            # any identity. Push after commit: generic wake-up to the
+            # topic named after the hash, which only that student's
+            # phone subscribed to; the reply text itself is fetched
+            # from here, never sent through FCM.
+            if not self.admin_guard():
+                return
+            text = _clean_support_text(body.get("text"))
+            if not text:
+                return self.reply(400, {"error": "text_required"})
+            if len(text) > SUPPORT_REPLY_MAX:
+                return self.reply(400, {"error": "text_too_long"})
+            reply_id = str(body.get("replyId", ""))
+            reply = {"id": reply_id if INSTALL_ID_RE.match(reply_id)
+                     else uuid.uuid4().hex,
+                     "from": "admin", "text": text, "at": now_iso()}
+            status, thread_hash = transact(
+                lambda data: _support_admin_reply(
+                    data, str(body.get("id", "")), reply))
+            if status == "not_found":
+                return self.reply(404, {"error": "not_found"})
+            if status == "no_channel":
+                return self.reply(409, {"error": "no_reply_channel"})
+            if status == "thread_full":
+                return self.reply(429, {"error": "thread_full"},
+                                  {"Retry-After": 3600})
+            # Element 15: answer the admin first, push after (same
+            # false-failure/duplicate trap as /support). ann_id
+            # carries the reply id so the phone's bell item
+            # (srv-<replyId>) dedupes against the fetch-on-open one.
+            self.reply(200, {"ok": True,
+                             "duplicate": status == "duplicate"})
+            if status == "ok" and thread_hash:
+                _reply_push_async(reply["id"], thread_hash)
+            return
         if path == "/admin/support/read":
             if not self.admin_guard():
                 return
@@ -1299,10 +2871,72 @@ class Handler(BaseHTTPRequestHandler):
             deleted, unread = transact(mutate)
             return self.reply(200, {"ok": True, "deleted": deleted,
                                     "unread": unread})
+        if path == "/admin/support/bulk":
+            # Element 15: one-action flood cleanup. Selector is an
+            # explicit ids list OR scope all/read/unread; action is
+            # delete/read/unread. allow_shrink: deleting every
+            # support message on purpose must not trip the
+            # catastrophic-wipe guard that protects stats.
+            if not self.admin_guard():
+                return
+            action = str(body.get("action", ""))
+            if action not in ("delete", "read", "unread"):
+                return self.reply(400, {"error": "bad_action"})
+            raw_ids = body.get("ids")
+            scope = str(body.get("scope", ""))
+            if isinstance(raw_ids, list):
+                ids = {str(i) for i in raw_ids[:1000]}
+                scope = ""
+            elif scope in ("all", "read", "unread"):
+                ids = None
+            else:
+                return self.reply(400, {"error": "selector_required"})
+            affected, unread = transact(
+                lambda data: _support_bulk(data, action, ids, scope),
+                allow_shrink=True)
+            return self.reply(200, {"ok": True, "affected": affected,
+                                    "unread": unread})
         return self.reply(404, {"error": "not_found"})
 
 
+class BoundedThreadingHTTPServer(ThreadingHTTPServer):
+    """Bounded handler threads (element 20): ThreadingHTTPServer
+    spawns a thread per connection without limit, so a slow-loris
+    flood could exhaust memory/threads. Beyond MAX_HANDLER_THREADS
+    the connection is closed immediately; legitimate traffic (a
+    few dozen students) never approaches the bound."""
+    daemon_threads = True
+    request_queue_size = 128
+
+    def __init__(self, *args, **kwargs):
+        self._slots = threading.BoundedSemaphore(
+            max(1, MAX_HANDLER_THREADS))
+        super().__init__(*args, **kwargs)
+
+    def process_request(self, request, client_address):
+        if not self._slots.acquire(blocking=False):
+            try:
+                request.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            request.close()
+            return
+        super().process_request(request, client_address)
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._slots.release()
+
+
 if __name__ == "__main__":
-    threading.Thread(target=_scheduler_loop, daemon=True).start()
+    if _storage_mode() == "unconfigured":
+        print("ERROR: DATABASE_URL is not set and ALLOW_FILE_STORAGE "
+              "is not enabled; refusing storage (503) instead of "
+              "writing to an ephemeral file.", file=sys.stderr,
+              flush=True)
+    else:
+        threading.Thread(target=_scheduler_loop, daemon=True).start()
     port = int(os.environ.get("PORT", "10000"))
-    ThreadingHTTPServer(("0.0.0.0", port), Handler).serve_forever()
+    BoundedThreadingHTTPServer(("0.0.0.0", port), Handler).serve_forever()
