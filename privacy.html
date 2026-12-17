@@ -21,104 +21,112 @@ a{color:#0B4DB8;font-weight:700}
 <p class="small">تطبيق «وجبات الجامعة» (University Meals) — آخر تحديث: 17 ديسمبر 2026</p>
 
 <h2>باختصار</h2>
-<p>التطبيق يحجز وجباتك بحسابك الرسمي، وكلمة سرّك لا تغادر هاتفك إلا إلى خوادم الوزارة الرسمية عند تسجيل الدخول. للمطور خادم صغير على Render يستقبل إحصائيات مجهولة فقط: معرّف تثبيت عشوائي، نسخة التطبيق، الولاية، اسم الإقامة إن عُرف، ونتيجة محاولات الحجز. لا يصله اسمك ولا رقم تسجيلك ولا كلمة سرّك، إلا إذا أرسلت رسالة دعم واخترت بنفسك إرفاق اسمك ورقم تسجيلك بها (الإرسال المجهول هو الافتراضي). لا إعلانات ولا أدوات تحليلات ولا بيع بيانات.</p>
+<p>التطبيق يحجز وجباتك بحسابك الرسمي، وكلمة سرّك لا تغادر هاتفك إلا إلى خادم الوزارة الرسمي عند تسجيل الدخول. للمطور خادم صغير على Render يستقبل إحصائيات مرتبطة بمعرّف تثبيت عشوائي: المعرّف نفسه، نسخة التطبيق، الولاية، اسم الإقامة إن عُرف، ونتيجة محاولات الحجز. لا يصله اسمك ولا رقم تسجيلك ولا كلمة سرّك، إلا إذا أرسلت رسالة دعم واخترت بنفسك إرفاق اسمك و/أو رقم تسجيلك بها (الإرسال دون هوية هو الافتراضي). لا إعلانات، ولا أداة تحليلات داخل التطبيق، ولا بيع بيانات. الإشعارات تمر عبر Firebase من Google، وهي تولّد معرّفًا خاصًا بها كما هو موضح أسفل.</p>
 
 <h2>ما يبقى على هاتفك</h2>
 <ul>
-<li>اسم المستخدم وكلمة السر محفوظان مشفّرين (AES-GCM بمفتاح في Android Keystore) داخل مساحة التطبيق الخاصة، ويُستعملان فقط لتسجيل دخولك وحجز وجباتك. رموز الجلسة محفوظة في مساحة التطبيق الخاصة على الجهاز.</li>
-<li>إعداداتك (الوجبات والمطاعم والأيام)، حالة حجوزاتك، حالة قراءة الإشعارات، ومعرّف التثبيت العشوائي محفوظة محليًا.</li>
+<li>كلمة سرّك محفوظة مشفّرة (AES-GCM بمفتاح في Android Keystore) داخل مساحة التطبيق الخاصة، وتُستعمل فقط لتسجيل دخولك تلقائيًا وحجز وجباتك. اسمك ورقم تسجيلك ورموز الجلسة محفوظة أيضًا في مساحة التطبيق الخاصة على الجهاز لعرض حسابك وإبقاء جلستك.</li>
+<li>إعداداتك (الوجبات والمطاعم والأيام والتذكير والقفل)، حالة حجوزاتك، حالة قراءة الإشعارات، ومعرّف التثبيت العشوائي محفوظة محليًا. معرّف التثبيت يبقى حتى بعد تسجيل الخروج، ويظهر لك في «الإعدادات ← التطبيق» ويمكنك نسخه من هناك.</li>
+<li>مسودات رسائل الدعم، رموز محادثات الدعم، ونسخة من محادثاتك وردود المطور محفوظة محليًا لتقرأها دون اتصال. تسجيل الخروج يمسح هذه النسخة المحلية ورموزها، فلا تعود قادرًا على قراءة الرد، وإن بقيت المحادثة عند الخادم.</li>
 <li>حذف التطبيق يحذف هذه البيانات من هاتفك، والنسخ الاحتياطي لبيانات التطبيق معطّل.</li>
 </ul>
 
 <h2>خوادم الوزارة الرسمية</h2>
-<p>تسجيل الدخول والحجز والإلغاء يتم مباشرة من هاتفك إلى النطاقات الرسمية فقط: progres.mesrs.dz وapi-webetu.mesrs.dz وgs-api.onou.dz، بحسابك أنت. المطور لا يرى كلمة سرّك، والحجز لا يمرّ عبر خادمه.</p>
+<p>تسجيل الدخول والحجز والإلغاء يتم مباشرة من هاتفك إلى النطاقات الرسمية فقط: progres.mesrs.dz وapi-webetu.mesrs.dz وgs-api.onou.dz، بحسابك أنت. كلمة السر تُرسل إلى progres.mesrs.dz عند تسجيل الدخول فقط. المطور لا يرى كلمة سرّك، والحجز لا يمرّ عبر خادمه.</p>
 
-<h2>خادم المطور (Render) — إحصائيات مجهولة</h2>
-<p>عند فتح التطبيق وبعد محاولات الحجز، يرسل التطبيق إلى خادم المطور على Render ‏(university-meals.onrender.com):</p>
+<h2>خادم المطور (Render) — إحصائيات بمعرّف عشوائي</h2>
+<p>عند فتح التطبيق (بحدّ أقصى مرة كل عشر دقائق تقريبًا) وبعد محاولات الحجز، يرسل التطبيق إلى خادم المطور على Render ‏(university-meals.onrender.com):</p>
 <ul>
-<li>معرّف تثبيت عشوائي يُولَّد على هاتفك، لا يرتبط باسمك أو رقم تسجيلك، مع وقت أول ظهوره وآخر ظهوره.</li>
-<li>نسخة التطبيق (اسمها ورقمها)، ورمز الولاية، واسم الإقامة الجامعية إن عُرفا من بيانات حسابك.</li>
-<li>نتيجة الحجز: ناجح أو جزئي أو فاشل، عدد الوجبات المحجوزة والفجوات، وصنف الخطأ (شبكة، وزارة، دخول…) دون نص الخطأ الأصلي. ويرتبط التقرير بمعرّف التثبيت العشوائي نفسه، ويُخزَّن عند الخادم بهاش قصير، لتمييز التثبيتات الفاشلة عن بعضها.</li>
+<li>معرّف تثبيت عشوائي يُولَّد على هاتفك ولا يرتبط باسمك أو رقم تسجيلك. يُحفظ معه وقت أول ظهوره وآخر ظهوره.</li>
+<li>اسم نسخة التطبيق ورقمها (يُحفظ الاسم)، ورمز الولاية، واسم الإقامة الجامعية إن عُرفا من بيانات حسابك.</li>
+<li>نتيجة الحجز: ناجح أو جزئي أو فاشل، عدد الوجبات المحجوزة والفجوات، صنف الخطأ (شبكة، وزارة، دخول…) دون نص الخطأ الأصلي، مع الولاية ونسخة التطبيق ووقت التقرير. يُرسل معرّف التثبيت مع التقرير، لكن الخادم لا يحفظه كما هو: يحفظ بصمة قصيرة منه فقط إن كان السجل معروفًا ونشطًا، لتمييز التثبيتات الفاشلة عن بعضها، وإلا حُفظ التقرير دون أي رابط بمعرّف.</li>
 </ul>
 <p>كما يطلب التطبيق من الخادم الإعلانات وشريط الصفحة الرئيسية، ويرسل رمز الولاية مع طلب الشريط إن عُرف. الغرض من الإحصائيات: معرفة عدد المستخدمين واكتشاف أعطال الحجز مبكرًا. الحجز نفسه لا يعتمد على هذا الخادم؛ إن تعطّل، يستمر الحجز عاديًا.</p>
-<p>الاحتفاظ: تُقلم سجلات نتائج الحجز الأقدم من 30 يومًا. سجل التثبيت المجهول يبقى ما دام التطبيق مستعملًا، ولا يُحذف تلقائيًا عند حذف التطبيق من هاتفك؛ يمكنك طلب حذفه بالتواصل مع المطور. البيانات محفوظة في قاعدة بيانات Postgres لدى Neon.</p>
+<p>الاحتفاظ: صيانة يومية عند الخادم تحذف سجل التثبيت الذي لم يظهر منذ 90 يومًا، وتحذف سجلات نتائج الحجز الأقدم من 30 يومًا (وقد تُحذف أقدم السجلات قبل ذلك إن امتلأ حدّ التخزين). حذف التطبيق من هاتفك لا يحذف السجل عند الخادم فورًا؛ يبقى حتى تنقضي 90 يومًا دون ظهور، أو تطلب حذفه بنفسك: انسخ معرّف التثبيت من «الإعدادات ← التطبيق» وأرسله للمطور. انتبه: إن طلبت الحذف والتطبيق ما زال مثبّتًا، سيُنشأ سجل جديد بنفس المعرّف عند فتح التطبيق من جديد، فاحذف التطبيق أولًا إن أردت الحذف نهائيًا. لا تنشر معرّفك علنًا. البيانات محفوظة في قاعدة بيانات Postgres لدى Neon.</p>
 
 <h2>رسائل الدعم</h2>
-<p>من قسم «الدعم» في التطبيق يمكنك إرسال رسالة إلى المطور. تصل الرسالة إلى خادم المطور على Render وتُحفظ في قاعدة بياناته لدى Neon حتى يحذفها المطور، وقد تُحذف الرسائل المقروءة القديمة عند امتلاء صندوق الدعم. الإرسال المجهول هو الافتراضي: يصل نص الرسالة ونسخة التطبيق فقط، بلا اسم ولا رقم تسجيل ولا معرّف تثبيت، ولا يُحفظ عنوان IP مع الرسالة. وإن اخترت «إرسال مع الاسم ورقم التسجيل» أُرفق اسمك ورقم تسجيلك كما يظهران في حسابك المسجل. تنبيه وصول الرسالة إلى هاتف المطور لا يحمل نصها ولا هويتك.</p>
+<p>من قسم «الدعم» في التطبيق يمكنك إرسال رسالة إلى المطور. تصل الرسالة إلى خادم المطور على Render وتُحفظ في قاعدة بياناته لدى Neon حتى يحذفها المطور. صندوق الدعم له حدّ تخزين: عند امتلائه تُحذف أقدم الرسائل المقروءة أولًا، وإن امتلأ برسائل غير مقروءة أو تجاوزت الرسائل حدًّا ساعيًا لمنع الإغراق، قد تُرفض رسالتك مؤقتًا ويخبرك التطبيق بذلك. لكل محادثة حدّ لعدد الردود والمتابعات.</p>
+<p>الإرسال دون هوية هو الافتراضي، ويصل فيه: نص الرسالة، نسخة التطبيق، رمز رسالة عشوائي يُحفظ كمعرّف للرسالة لمنع تكرارها عند إعادة المحاولة، ورمز محادثة عشوائي يُولِّده التطبيق ويبقى على هاتفك ويُحفظ عند الخادم بصمته الرقمية فقط (لا الرمز نفسه). لا يصل اسمك ولا رقم تسجيلك ولا معرّف تثبيتك، ولا يُحفظ عنوان IP مع الرسالة (يُستعمل مؤقتًا في ذاكرة الخادم لحدود منع الإغراق فقط). وإن اخترت «إرسال مع الاسم ورقم التسجيل» أُرفق ما هو محفوظ من حسابك على هاتفك: الاسم ورقم التسجيل معًا، أو أحدهما فقط إن لم يوجد الآخر، ويظهر للمطور بوصفه غير موثّق، لأن الخادم لا يتحقق منه مستقلًا. شاشة الدعم تخبرك قبل الإرسال بما سيصل بالضبط.</p>
+<p>يمكن للمطور الرد عليك داخل التطبيق بفضل رمز المحادثة، حتى لو أرسلت دون هوية، فتقرأ الرد بهذا الرمز وحده. متابعتك في نفس المحادثة لا ترفق هويتك أيضًا، حتى لو كانت رسالتك الأولى معرّفة. تنبيه وصول رسالتك إلى هاتف المطور عام، لا يحمل نصها ولا هويتك. حذف المحادثة من الخادم يقطع قناة الرد من جهته، وتسجيل الخروج أو حذف التطبيق يمسح الرمز والنسخة المحلية من هاتفك فلا تعود قادرًا على قراءة الرد.</p>
 
 <h2>الإشعارات (Firebase)</h2>
-<p>يستعمل التطبيق Firebase Cloud Messaging من Google لإيصال إعلانات المطور وتنبيهات التحديث، ويشترك في موضوع الإعلانات العامة (announcements). رمز جهاز الإشعارات يُحفظ على هاتفك ولا يُرسل إلى خادم المطور، وGoogle تعالجه مع عنوان IP وفق سياستها الخاصة. تذكيرات الوجبات تُولَّد محليًا على هاتفك.</p>
+<p>يستعمل التطبيق Firebase Cloud Messaging من Google لإيصال إعلانات المطور وتنبيهات التحديث وردود الدعم. مكتبة Firebase نفسها تولّد معرّف تثبيت Firebase ورمز إشعارات للجهاز، وتعالجهما Google مع عنوان IP واشتراكات المواضيع وفق سياستها الخاصة؛ هذا غير معرّف التثبيت العشوائي عند خادم المطور، ولا توجد في التطبيق أداة تحليلات أو إعلانات. يشترك التطبيق في موضوع الإعلانات العامة (announcements)، وفي موضوع خاص بكل محادثة دعم تفتحها اسمه مشتق من بصمة رمز المحادثة، ليصلك تنبيه عام عند رد المطور دون نص الرد. رمز جهاز الإشعارات يُحفظ على هاتفك ولا يُرسل إلى خادم المطور. تذكيرات الوجبات اختيارية، معطّلة افتراضيًا، وتُولَّد محليًا على هاتفك للوجبات التي اخترتها إن فعّلتها من الإعدادات.</p>
 
-<h2>التحديثات (GitHub Pages)</h2>
-<p>يفحص التطبيق صفحة GitHub Pages الخاصة به (guelma-dev.github.io/xb) لمعرفة التحديثات والإعلانات، وينزّل ملف التحديث عند موافقتك. قبل التثبيت يتحقق من حجم الملف وبصمته الرقمية SHA-256، ويعرض نظام أندرويد نافذة تأكيد كل مرة. لا تُرسل بيانات شخصية في هذا الفحص، لكن GitHub — كأي خادم — يرى عنوان IP للطلب.</p>
+<h2>التحديثات والإعلانات (GitHub Pages)</h2>
+<p>يفحص التطبيق صفحة GitHub Pages الخاصة به (guelma-dev.github.io/xb) لمعرفة التحديثات والإعلانات، وينزّل ملف التحديث عند موافقتك. قبل التثبيت يتحقق من حجم الملف وبصمته الرقمية SHA-256 وأن مصدره نفس الموقع، ويعرض نظام أندرويد نافذة تأكيد كل مرة. لا تُرسل بيانات شخصية في هذا الفحص، لكن GitHub — كأي خادم — يرى عنوان IP للطلب.</p>
 
 <h2>عناوين IP وسجلات البنية التحتية</h2>
-<p>أي اتصال شبكي يكشف عنوان IP لجهازك للخادم المستقبِل (الوزارة، Render، Neon، Google، GitHub). التطبيق نفسه لا يجمع عناوين IP ولا يخزنها في قاعدة بيانات المطور، لكن مزوّدي الاستضافة قد يحتفظون بسجلات تقنية وفق سياساتهم، وهذا خارج سيطرة المطور.</p>
+<p>أي اتصال شبكي يكشف عنوان IP لجهازك للخادم المستقبِل (الوزارة، Render، Neon، Google، GitHub). التطبيق نفسه لا يجمع عناوين IP ولا يخزنها في قاعدة بيانات المطور؛ خادم المطور يستعملها مؤقتًا في ذاكرته لحدود منع الإغراق فقط. لكن مزوّدي الاستضافة قد يحتفظون بسجلات تقنية وفق سياساتهم، وهذا خارج سيطرة المطور.</p>
 
 <h2>صلاحيات التطبيق</h2>
 <ul>
 <li>الإنترنت وحالة الشبكة: الحجز والفحوص أعلاه.</li>
-<li>الإشعارات: تذكيرات الوجبات وإعلانات المطور.</li>
+<li>الإشعارات: تذكيرات الوجبات الاختيارية وإعلانات المطور وردود الدعم.</li>
 <li>التشغيل بعد إعادة تشغيل الهاتف: إعادة جدولة الحجز والتذكيرات.</li>
 <li>تثبيت التطبيقات: تثبيت تحديثات هذا التطبيق فقط، بعد التحقق من البصمة وبموافقتك في نافذة النظام.</li>
 <li>صلاحيات Firebase القياسية (الاستيقاظ واستقبال رسائل Google): إيصال الإشعارات.</li>
+<li>قفل التطبيق الاختياري يستعمل بصمة أو رمز قفل جهازك عبر نظام أندرويد نفسه؛ بيانات بصمتك لا تصل التطبيق ولا أي خادم.</li>
 </ul>
 <p>لا يطلب التطبيق الموقع ولا جهات الاتصال ولا الكاميرا ولا الميكروفون ولا الملفات.</p>
 
 <h2>التواصل</h2>
-<p>المطور: <a href="https://t.me/vmw23">Created by: @vmw23</a> على تلغرام. لطلب حذف سجل تثبيتك المجهول أو رسالة دعم عرّفت فيها بنفسك، أو أي سؤال عن الخصوصية، راسله هناك.</p>
+<p>المطور: <a href="https://t.me/vmw23">Created by: @vmw23</a> على تلغرام. لطلب حذف سجل تثبيتك أرسل له معرّف التثبيت من «الإعدادات ← التطبيق» (بعد حذف التطبيق إن أردت الحذف نهائيًا)، ولطلب حذف رسالة دعم عرّفت فيها بنفسك أو أي سؤال عن الخصوصية، راسله هناك.</p>
 
 <div class="en">
 <h2>Privacy Policy</h2>
 <p class="small">University Meals — Last updated: 17 December 2026</p>
 
 <h2>In short</h2>
-<p>The app books your meals with your own official account, and your password leaves your phone only to the official ministry servers when signing in. The developer runs a small server on Render that receives anonymous statistics only: a random install ID, the app version, your wilaya, your residence name if known, and booking outcomes. It never receives your name, student number, or password — unless you send a support message and choose to attach your name and student number to it yourself (anonymous is the default). No ads, no analytics tools, no data selling.</p>
+<p>The app books your meals with your own official account, and your password leaves your phone only to the official ministry server when signing in. The developer runs a small server on Render that receives statistics tied to a random install ID: the ID itself, the app version, your wilaya, your residence name if known, and booking outcomes. It never receives your name, student number, or password — unless you send a support message and choose to attach your name and/or student number to it yourself (sending without identity is the default). No ads, no analytics tool inside the app, no data selling. Notifications go through Google's Firebase, which generates an ID of its own, as explained below.</p>
 
 <h2>What stays on your phone</h2>
 <ul>
-<li>Your username and password are stored encrypted (AES-GCM with a key in the Android Keystore) in the app's private storage, and are used only to sign you in and book your meals. Session tokens are kept in the app's private storage on the device.</li>
-<li>Your settings (meals, restaurants, days), booking status, notification read state, and the random install ID are stored locally.</li>
+<li>Your password is stored encrypted (AES-GCM with a key in the Android Keystore) in the app's private storage, and is used only to sign you in automatically and book your meals. Your name, student number, and session tokens are also kept in the app's private storage on the device, to show your account and keep your session.</li>
+<li>Your settings (meals, restaurants, days, reminder, lock), booking status, notification read state, and the random install ID are stored locally. The install ID survives signing out; you can see and copy it under Settings → App.</li>
+<li>Support message drafts, support conversation codes, and a copy of your conversations and the developer's replies are stored locally so you can read them offline. Signing out wipes this local copy and its codes, so you can no longer read replies, even though the conversation may still exist on the server.</li>
 <li>Uninstalling the app deletes this data from your phone, and backup of app data is disabled.</li>
 </ul>
 
 <h2>Official ministry servers</h2>
-<p>Sign-in, booking, and cancellation go directly from your phone to the official domains only: progres.mesrs.dz, api-webetu.mesrs.dz, and gs-api.onou.dz, using your own account. The developer never sees your password, and booking does not pass through the developer's server.</p>
+<p>Sign-in, booking, and cancellation go directly from your phone to the official domains only: progres.mesrs.dz, api-webetu.mesrs.dz, and gs-api.onou.dz, using your own account. Your password is sent only to progres.mesrs.dz, at sign-in. The developer never sees your password, and booking does not pass through the developer's server.</p>
 
-<h2>The developer's server (Render) — anonymous statistics</h2>
-<p>When you open the app and after booking attempts, the app sends the following to the developer's server on Render (university-meals.onrender.com):</p>
+<h2>The developer's server (Render) — statistics with a random ID</h2>
+<p>When you open the app (at most about once every ten minutes) and after booking attempts, the app sends the following to the developer's server on Render (university-meals.onrender.com):</p>
 <ul>
-<li>A random install ID generated on your phone, not linked to your name or student number, with its first-seen and last-seen times.</li>
-<li>The app version (name and code), wilaya code, and university residence name if known from your account data.</li>
-<li>The booking outcome: success, partial, or failure; the numbers of booked meals and gaps; and an error category (network, ministry, sign-in…) — never the raw error text. The report is linked to the same random install ID, stored on the server as a short hash, so distinct failing installs can be told apart.</li>
+<li>A random install ID generated on your phone, not linked to your name or student number, stored with its first-seen and last-seen times.</li>
+<li>The app version name and code (the name is stored), wilaya code, and university residence name if known from your account data.</li>
+<li>The booking outcome: success, partial, or failure; the numbers of booked meals and gaps; an error category (network, ministry, sign-in…) — never the raw error text; plus the wilaya, app version, and report time. The install ID is sent with the report, but the server never stores it as-is: it stores only a short fingerprint of it when the record is known and active, so distinct failing installs can be told apart; otherwise the report is stored with no link to any ID.</li>
 </ul>
 <p>The app also fetches announcements and the home banner from this server, sending the wilaya code with the banner request if known. The statistics exist to count users and spot booking failures early. Booking itself does not depend on this server; if it is down, booking continues normally.</p>
-<p>Retention: booking-outcome records older than 30 days are pruned. The anonymous install record remains while the app is in use and is not deleted automatically when you uninstall; you can ask the developer to delete it. Data is stored in a Postgres database hosted by Neon.</p>
+<p>Retention: daily maintenance on the server deletes an install record that has not been seen for 90 days, and booking-outcome records older than 30 days (the oldest records may be removed sooner if a storage cap fills up). Uninstalling does not delete the server record at once; it stays until 90 days pass without a sighting, or until you ask for its deletion: copy your install ID from Settings → App and send it to the developer. Note: if you ask for deletion while the app is still installed, a new record with the same ID is created the next time you open the app, so uninstall first if you want the deletion to be final. Do not post your ID publicly. Data is stored in a Postgres database hosted by Neon.</p>
 
 <h2>Support messages</h2>
-<p>From the app's Support section you can send a message to the developer. It reaches the developer's server on Render and is stored in his Neon database until he deletes it; old read messages may be removed when the support inbox fills up. Anonymous sending is the default: only the message text and app version arrive, with no name, student number, or install ID, and no IP address is stored with the message. If you choose “send with name and student number”, your name and student number are attached as they appear in your signed-in account. The arrival alert on the developer's phone carries neither the message text nor your identity.</p>
+<p>From the app's Support section you can send a message to the developer. It reaches the developer's server on Render and is stored in his Neon database until he deletes it. The support inbox has a storage cap: when it fills, the oldest read messages are removed first; if it is full of unread messages, or messages exceed an hourly anti-flood limit, your message may be refused temporarily and the app tells you so. Each conversation also has a cap on replies and follow-ups.</p>
+<p>Sending without identity is the default. What arrives then is: the message text, the app version, a random message code stored as the message's ID so a retry cannot duplicate it, and a random conversation code generated by the app and kept on your phone, of which the server stores only the digital fingerprint (hash), never the code itself. Your name, student number, and install ID do not arrive, and no IP address is stored with the message (it is used only temporarily in the server's memory for anti-flood limits). If you choose “send with name and student number”, whatever your account holds on your phone is attached: name and student number together, or only one of them if the other is missing; it is shown to the developer as unverified, because the server does not check it independently. The Support screen tells you exactly what will arrive before you send.</p>
+<p>The developer can reply inside the app thanks to the conversation code, even if you sent without identity: you read the reply with that code alone. Follow-ups in the same conversation attach no identity either, even if your first message had one. The arrival alert on the developer's phone is generic and carries neither the message text nor your identity. Deleting the conversation on the server ends the reply channel from that side; signing out or uninstalling wipes the code and the local copy from your phone, so you can no longer read replies.</p>
 
 <h2>Notifications (Firebase)</h2>
-<p>The app uses Google's Firebase Cloud Messaging to deliver developer announcements and update alerts, and subscribes to the public announcements topic. The device notification token is kept on your phone and is not sent to the developer's server; Google processes it and your IP address under its own policy. Meal reminders are generated locally on your phone.</p>
+<p>The app uses Google's Firebase Cloud Messaging to deliver developer announcements, update alerts, and support replies. The Firebase library itself generates a Firebase installation ID and a device notification token, which Google processes together with your IP address and topic subscriptions under its own policy; this is separate from the random install ID on the developer's server, and the app contains no analytics or advertising tool. The app subscribes to the public announcements topic, plus a per-support-conversation topic named after the conversation code's fingerprint, so a generic alert (without the reply text) reaches you when the developer answers. The device notification token is kept on your phone and is not sent to the developer's server. Meal reminders are optional, off by default, and generated locally on your phone for the meals you selected, if you turn them on in Settings.</p>
 
-<h2>Updates (GitHub Pages)</h2>
-<p>The app checks its GitHub Pages site (guelma-dev.github.io/xb) for updates and announcements, and downloads the update file with your approval. Before installing, it verifies the file size and SHA-256 fingerprint, and Android shows a confirmation dialog every time. No personal data is sent in this check, but GitHub — like any server — sees the request's IP address.</p>
+<h2>Updates and announcements (GitHub Pages)</h2>
+<p>The app checks its GitHub Pages site (guelma-dev.github.io/xb) for updates and announcements, and downloads the update file with your approval. Before installing, it verifies the file size, its SHA-256 fingerprint, and that it comes from the same site, and Android shows a confirmation dialog every time. No personal data is sent in this check, but GitHub — like any server — sees the request's IP address.</p>
 
 <h2>IP addresses and infrastructure logs</h2>
-<p>Any network connection reveals your device's IP address to the receiving server (the ministry, Render, Neon, Google, GitHub). The app itself does not collect IP addresses or store them in the developer's database, but hosting providers may keep technical logs under their own policies, which is outside the developer's control.</p>
+<p>Any network connection reveals your device's IP address to the receiving server (the ministry, Render, Neon, Google, GitHub). The app itself does not collect IP addresses or store them in the developer's database; the developer's server uses them only temporarily in memory for anti-flood limits. Hosting providers may keep technical logs under their own policies, which is outside the developer's control.</p>
 
 <h2>App permissions</h2>
 <ul>
 <li>Internet and network state: booking and the checks above.</li>
-<li>Notifications: meal reminders and developer announcements.</li>
+<li>Notifications: optional meal reminders, developer announcements, and support replies.</li>
 <li>Run after reboot: rescheduling booking and reminders.</li>
 <li>Install packages: installing this app's own updates only, after fingerprint verification and your confirmation in the system dialog.</li>
 <li>Standard Firebase permissions (wake lock, receiving Google messages): delivering notifications.</li>
+<li>The optional app lock uses your device fingerprint or screen-lock credential through Android itself; your fingerprint data reaches neither the app nor any server.</li>
 </ul>
 <p>The app does not request location, contacts, camera, microphone, or files.</p>
 
 <h2>Contact</h2>
-<p>Developer: <a href="https://t.me/vmw23">Created by: @vmw23</a> on Telegram. To request deletion of your anonymous install record or of a support message in which you identified yourself, or to ask any privacy question, message him there.</p>
+<p>Developer: <a href="https://t.me/vmw23">Created by: @vmw23</a> on Telegram. To request deletion of your install record, send him the install ID from Settings → App (after uninstalling, if you want the deletion to be final); to request deletion of a support message in which you identified yourself, or to ask any privacy question, message him there.</p>
 </div>
 </main>
 </body>
