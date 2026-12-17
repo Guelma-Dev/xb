@@ -43,6 +43,22 @@ secret (POST body, never a URL) reads that conversation's replies — so an
 anonymous student receives the developer's reply without any identity or
 install link. The reply push is a generic FCM message to a topic named
 after the hash; no reply text or identity travels through FCM.
+Admin-only trial update channel: GET/POST /admin/update-channel sit
+behind admin_guard (X-Admin-Password) like every sensitive action — the
+matricule alone reveals nothing, and an unauthenticated caller gets the
+same 401 as any other admin route. The stored adminUpdate section
+(versionCode/versionName/apkUrl/size/sha256/notes) is returned only
+after the password checks out. The trial APK itself is NOT served here
+and its URL must not be guessable: validation requires HTTPS on the
+publishing host (the host the app already pins for updates) with an
+unguessable path segment (>=24 chars, e.g. a random hex directory under
+an unlisted path), never the public university-meals.apk path. The link
+exists only in this guarded response — it is not in update.json, not
+linked from the landing page, and a leaked link is revoked by clearing
+the channel and deleting/renaming the uploaded file. A short-lived
+token proxy was rejected as disproportionate new infrastructure for a
+single-owner trial channel; size+SHA-256 verification in the app still
+gates installation either way.
 Storage: Postgres (DATABASE_URL) single-row JSONB, so stats/announcements
 survive redeploys/restarts. A local JSON file is used ONLY when
 ALLOW_FILE_STORAGE=1 is set explicitly (local dev/tests); without
@@ -266,6 +282,10 @@ def ensure(data):
         data["supportMessages"] = []
     data.setdefault("lastSupportAlertAt", 0)
     data.setdefault("lastPruneAt", 0)
+    if not isinstance(data.get("adminUpdate"), dict):
+        # Admin trial channel: absent/corrupt means "no trial build",
+        # never a half-formed record the app might act on.
+        data["adminUpdate"] = None
     if not isinstance(data.get("_stateVersion"), int):
         data["_stateVersion"] = 0
     return data
@@ -619,7 +639,8 @@ def load_cached(max_age=None):
 
 _SECTION_DEFAULTS = {"announcements": [], "banner": {"on": False,
                      "text": "", "wilaya": "", "id": 0},
-                     "supportMessages": [], "bookingHealth": []}
+                     "supportMessages": [], "bookingHealth": [],
+                     "adminUpdate": None}
 
 
 def load_section(name, max_age=None):
@@ -1964,6 +1985,86 @@ def _reply_push_async(reply_id, thread_hash):
                      args=(reply_id, thread_hash), daemon=True).start()
 
 
+# ---- admin-only trial update channel ----
+# The trial APK lives at an unlisted, unguessable path on the same
+# publishing host the app pins for public updates (Updater.UPDATE_HOST),
+# so the existing download/verify/install path works unchanged and no
+# new file-serving infrastructure exists to secure. The URL is disclosed
+# only by the password-guarded endpoint below; validation refuses any
+# URL a student could guess (including the public APK path) so the
+# channel can never be pointed at a discoverable file by mistake.
+ADMIN_UPDATE_HOST = "guelma-dev.github.io"
+ADMIN_UPDATE_MAX_SIZE = 50 * 1024 * 1024
+_ADMIN_UPDATE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9_-]{24,}$")
+_SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+
+
+def _validate_admin_update(raw):
+    """(clean, None) or (None, field) — fail-closed, mirroring the
+    app's parseUpdate gates (64-hex sha256, sane size, HTTPS pinned
+    host) plus the unguessable-segment rule. mandatory is always
+    forced False: a trial build must never trap even the owner."""
+    if not isinstance(raw, dict):
+        return None, "update"
+    code = raw.get("versionCode")
+    if isinstance(code, bool) or not isinstance(code, int) \
+            or not (0 < code <= 10000000):
+        return None, "versionCode"
+    name = raw.get("versionName")
+    if not isinstance(name, str) or not name.strip() \
+            or len(name.strip()) > 40 \
+            or any(ord(c) < 32 for c in name):
+        return None, "versionName"
+    url = raw.get("apkUrl")
+    if not isinstance(url, str) or len(url) > 500:
+        return None, "apkUrl"
+    try:
+        parts = urllib.parse.urlparse(url.strip())
+        port = parts.port
+    except ValueError:
+        return None, "apkUrl"
+    segments = [s for s in parts.path.split("/") if s]
+    if parts.scheme.lower() != "https" \
+            or (parts.hostname or "").lower() != ADMIN_UPDATE_HOST \
+            or parts.username or parts.password \
+            or port not in (None, 443) \
+            or parts.fragment \
+            or not parts.path.lower().endswith(".apk") \
+            or not any(_ADMIN_UPDATE_SEGMENT_RE.match(s)
+                       for s in segments):
+        return None, "apkUrl"
+    size = raw.get("size")
+    if isinstance(size, bool) or not isinstance(size, int) \
+            or not (0 < size <= ADMIN_UPDATE_MAX_SIZE):
+        return None, "size"
+    sha = raw.get("sha256")
+    if not isinstance(sha, str) or not _SHA256_RE.match(sha.strip()):
+        return None, "sha256"
+    notes = raw.get("notes", "")
+    if isinstance(notes, list):
+        if not all(isinstance(n, str) for n in notes):
+            return None, "notes"
+        notes = "\n".join(notes)
+    if not isinstance(notes, str) or len(notes) > 500:
+        return None, "notes"
+    return {"versionCode": code, "versionName": name.strip(),
+            "apkUrl": url.strip(), "size": size,
+            "sha256": sha.strip().lower(), "mandatory": False,
+            "notes": notes.strip()}, None
+
+
+def _admin_update_view(stored):
+    """What the guarded GET returns: the stored record re-validated,
+    so a corrupt or hand-edited state can never leak a bad URL."""
+    clean, _field = _validate_admin_update(stored)
+    if clean is None:
+        return None
+    if isinstance(stored, dict) \
+            and isinstance(stored.get("updatedAt"), str):
+        clean["updatedAt"] = stored["updatedAt"][:40]
+    return clean
+
+
 class Handler(BaseHTTPRequestHandler):
     # Bounded socket waits (element 20): a slow-loris client that
     # dribbles headers/body is cut at HTTP_TIMEOUT_S instead of
@@ -2190,6 +2291,17 @@ class Handler(BaseHTTPRequestHandler):
                 return
             b = load_section("banner", ADMIN_SECTION_CACHE_S) or {}
             return self.reply(200, {"banner": b})
+        if path == "/admin/update-channel":
+            # Trial channel: password first, always. Without it the
+            # reply is the generic admin 401 — no hint that a trial
+            # build, its version, or its URL exists. Fresh projected
+            # read (no cache): the owner opens this right after
+            # publishing a trial and must see exactly what is stored.
+            if not self.admin_guard():
+                return
+            return self.reply(200, {"ok": True, "update":
+                                    _admin_update_view(
+                                        load_section("adminUpdate"))})
         if path == "/admin/support":
             if not self.admin_guard():
                 return
@@ -2648,6 +2760,34 @@ class Handler(BaseHTTPRequestHandler):
 
             return self.reply(200, {"ok": True,
                                     "banner": transact(mutate)})
+        if path == "/admin/update-channel":
+            if not self.admin_guard():
+                return
+            # {"clear": true} or {"update": null} empties the channel;
+            # otherwise the body (or its "update" member) is the trial
+            # record. Invalid records are refused whole — the previous
+            # channel content is never half-overwritten.
+            if body.get("clear") is True or (
+                    "update" in body and body["update"] is None):
+                def clear(data):
+                    had = data.get("adminUpdate") is not None
+                    data["adminUpdate"] = None
+                    return None, had
+                return self.reply(200, {"ok": True,
+                                        "update": transact(clear)})
+            clean, field = _validate_admin_update(
+                body.get("update", body))
+            if clean is None:
+                return self.reply(400, {
+                    "error": "invalid_admin_update", "field": field})
+            clean["updatedAt"] = now_iso()
+
+            def mutate(data):
+                data["adminUpdate"] = dict(clean)
+                return _admin_update_view(data["adminUpdate"]), True
+
+            return self.reply(200, {"ok": True,
+                                    "update": transact(mutate)})
         if path == "/announce":
             if not self.admin_guard():
                 return
