@@ -26,7 +26,7 @@ a{color:#0B4DB8;font-weight:700}
 <h2>ما يبقى على هاتفك</h2>
 <ul>
 <li>كلمة سرّك محفوظة مشفّرة (AES-GCM بمفتاح في Android Keystore) داخل مساحة التطبيق الخاصة، وتُستعمل فقط لتسجيل دخولك تلقائيًا وحجز وجباتك. اسمك ورقم تسجيلك ورموز الجلسة محفوظة أيضًا في مساحة التطبيق الخاصة على الجهاز لعرض حسابك وإبقاء جلستك.</li>
-<li>إعداداتك (الوجبات والمطاعم والأيام والتذكير والقفل)، حالة حجوزاتك، حالة قراءة الإشعارات، ومعرّف التثبيت العشوائي محفوظة محليًا. معرّف التثبيت يبقى حتى بعد تسجيل الخروج، ويظهر لك في «الإعدادات ← التطبيق» ويمكنك نسخه من هناك.</li>
+<li>إعداداتك (الوجبات والمطاعم والأيام والتذكير والقفل)، حالة حجوزاتك، حالة قراءة الإشعارات، ومعرّف التثبيت العشوائي محفوظة محليًا. معرّف التثبيت يبقى حتى بعد تسجيل الخروج، ولا يظهر في واجهة التطبيق.</li>
 <li>مسودات رسائل الدعم، رموز محادثات الدعم، ونسخة من محادثاتك وردود المطور محفوظة محليًا لتقرأها دون اتصال. تسجيل الخروج يمسح هذه النسخة المحلية ورموزها، فلا تعود قادرًا على قراءة الرد، وإن بقيت المحادثة عند الخادم.</li>
 <li>حذف التطبيق يحذف هذه البيانات من هاتفك، والنسخ الاحتياطي لبيانات التطبيق معطّل.</li>
 </ul>
@@ -42,7 +42,7 @@ a{color:#0B4DB8;font-weight:700}
 <li>نتيجة الحجز: ناجح أو جزئي أو فاشل، عدد الوجبات المحجوزة والفجوات، صنف الخطأ (شبكة، وزارة، دخول…) دون نص الخطأ الأصلي، مع الولاية ونسخة التطبيق ووقت التقرير. يُرسل معرّف التثبيت مع التقرير، لكن الخادم لا يحفظه كما هو: يحفظ بصمة قصيرة منه فقط إن كان السجل معروفًا ونشطًا، لتمييز التثبيتات الفاشلة عن بعضها، وإلا حُفظ التقرير دون أي رابط بمعرّف.</li>
 </ul>
 <p>كما يطلب التطبيق من الخادم الإعلانات وشريط الصفحة الرئيسية، ويرسل رمز الولاية مع طلب الشريط إن عُرف. الغرض من الإحصائيات: معرفة عدد المستخدمين واكتشاف أعطال الحجز مبكرًا. الحجز نفسه لا يعتمد على هذا الخادم؛ إن تعطّل، يستمر الحجز عاديًا.</p>
-<p>الاحتفاظ: صيانة يومية عند الخادم تحذف سجل التثبيت الذي لم يظهر منذ 90 يومًا، وتحذف سجلات نتائج الحجز الأقدم من 30 يومًا (وقد تُحذف أقدم السجلات قبل ذلك إن امتلأ حدّ التخزين). حذف التطبيق من هاتفك لا يحذف السجل عند الخادم فورًا؛ يبقى حتى تنقضي 90 يومًا دون ظهور، أو تطلب حذفه بنفسك: انسخ معرّف التثبيت من «الإعدادات ← التطبيق» وأرسله للمطور. انتبه: إن طلبت الحذف والتطبيق ما زال مثبّتًا، سيُنشأ سجل جديد بنفس المعرّف عند فتح التطبيق من جديد، فاحذف التطبيق أولًا إن أردت الحذف نهائيًا. لا تنشر معرّفك علنًا. البيانات محفوظة في قاعدة بيانات Postgres لدى Neon.</p>
+<p>الاحتفاظ: صيانة يومية عند الخادم تحذف سجل التثبيت الذي لم يظهر منذ 90 يومًا، وتحذف سجلات نتائج الحجز الأقدم من 30 يومًا (وقد تُحذف أقدم السجلات قبل ذلك إن امتلأ حدّ التخزين). حذف التطبيق من هاتفك لا يحذف السجل عند الخادم فورًا؛ يبقى حتى تنقضي 90 يومًا دون ظهور ثم يُحذف تلقائيًا. المعرّف لا يظهر في التطبيق ولا يرتبط باسمك أو رقم تسجيلك، فلا يمكن للمطور تمييز سجلّك بعينه لحذفه قبل ذلك؛ الحذف التلقائي بعد 90 يومًا دون ظهور هو طريق حذف سجل التثبيت. البيانات محفوظة في قاعدة بيانات Postgres لدى Neon.</p>
 
 <h2>رسائل الدعم</h2>
 <p>من قسم «الدعم» في التطبيق يمكنك إرسال رسالة إلى المطور. تصل الرسالة إلى خادم المطور على Render وتُحفظ في قاعدة بياناته لدى Neon حتى يحذفها المطور. صندوق الدعم له حدّ تخزين: عند امتلائه تُحذف أقدم الرسائل المقروءة أولًا، وإن امتلأ برسائل غير مقروءة أو تجاوزت الرسائل حدًّا ساعيًا لمنع الإغراق، قد تُرفض رسالتك مؤقتًا ويخبرك التطبيق بذلك. لكل محادثة حدّ لعدد الردود والمتابعات.</p>
@@ -70,7 +70,7 @@ a{color:#0B4DB8;font-weight:700}
 <p>لا يطلب التطبيق الموقع ولا جهات الاتصال ولا الكاميرا ولا الميكروفون ولا الملفات.</p>
 
 <h2>التواصل</h2>
-<p>المطور: <a href="https://t.me/vmw23">Created by: @vmw23</a> على تلغرام. لطلب حذف سجل تثبيتك أرسل له معرّف التثبيت من «الإعدادات ← التطبيق» (بعد حذف التطبيق إن أردت الحذف نهائيًا)، ولطلب حذف رسالة دعم عرّفت فيها بنفسك أو أي سؤال عن الخصوصية، راسله هناك.</p>
+<p>المطور: <a href="https://t.me/vmw23">Created by: @vmw23</a> على تلغرام. سجل التثبيت يُحذف تلقائيًا بعد 90 يومًا دون ظهور كما هو موضح أعلاه. لطلب حذف رسالة دعم عرّفت فيها بنفسك أو أي سؤال عن الخصوصية، راسله هناك.</p>
 
 <div class="en">
 <h2>Privacy Policy</h2>
@@ -82,7 +82,7 @@ a{color:#0B4DB8;font-weight:700}
 <h2>What stays on your phone</h2>
 <ul>
 <li>Your password is stored encrypted (AES-GCM with a key in the Android Keystore) in the app's private storage, and is used only to sign you in automatically and book your meals. Your name, student number, and session tokens are also kept in the app's private storage on the device, to show your account and keep your session.</li>
-<li>Your settings (meals, restaurants, days, reminder, lock), booking status, notification read state, and the random install ID are stored locally. The install ID survives signing out; you can see and copy it under Settings → App.</li>
+<li>Your settings (meals, restaurants, days, reminder, lock), booking status, notification read state, and the random install ID are stored locally. The install ID survives signing out and is never shown in the app's interface.</li>
 <li>Support message drafts, support conversation codes, and a copy of your conversations and the developer's replies are stored locally so you can read them offline. Signing out wipes this local copy and its codes, so you can no longer read replies, even though the conversation may still exist on the server.</li>
 <li>Uninstalling the app deletes this data from your phone, and backup of app data is disabled.</li>
 </ul>
@@ -98,7 +98,7 @@ a{color:#0B4DB8;font-weight:700}
 <li>The booking outcome: success, partial, or failure; the numbers of booked meals and gaps; an error category (network, ministry, sign-in…) — never the raw error text; plus the wilaya, app version, and report time. The install ID is sent with the report, but the server never stores it as-is: it stores only a short fingerprint of it when the record is known and active, so distinct failing installs can be told apart; otherwise the report is stored with no link to any ID.</li>
 </ul>
 <p>The app also fetches announcements and the home banner from this server, sending the wilaya code with the banner request if known. The statistics exist to count users and spot booking failures early. Booking itself does not depend on this server; if it is down, booking continues normally.</p>
-<p>Retention: daily maintenance on the server deletes an install record that has not been seen for 90 days, and booking-outcome records older than 30 days (the oldest records may be removed sooner if a storage cap fills up). Uninstalling does not delete the server record at once; it stays until 90 days pass without a sighting, or until you ask for its deletion: copy your install ID from Settings → App and send it to the developer. Note: if you ask for deletion while the app is still installed, a new record with the same ID is created the next time you open the app, so uninstall first if you want the deletion to be final. Do not post your ID publicly. Data is stored in a Postgres database hosted by Neon.</p>
+<p>Retention: daily maintenance on the server deletes an install record that has not been seen for 90 days, and booking-outcome records older than 30 days (the oldest records may be removed sooner if a storage cap fills up). Uninstalling does not delete the server record at once; it stays until 90 days pass without a sighting and is then deleted automatically. The ID is never shown in the app and is not linked to your name or student number, so the developer cannot single out your record to delete it sooner; automatic deletion after 90 days without a sighting is how an install record is deleted. Data is stored in a Postgres database hosted by Neon.</p>
 
 <h2>Support messages</h2>
 <p>From the app's Support section you can send a message to the developer. It reaches the developer's server on Render and is stored in his Neon database until he deletes it. The support inbox has a storage cap: when it fills, the oldest read messages are removed first; if it is full of unread messages, or messages exceed an hourly anti-flood limit, your message may be refused temporarily and the app tells you so. Each conversation also has a cap on replies and follow-ups.</p>
@@ -126,7 +126,7 @@ a{color:#0B4DB8;font-weight:700}
 <p>The app does not request location, contacts, camera, microphone, or files.</p>
 
 <h2>Contact</h2>
-<p>Developer: <a href="https://t.me/vmw23">Created by: @vmw23</a> on Telegram. To request deletion of your install record, send him the install ID from Settings → App (after uninstalling, if you want the deletion to be final); to request deletion of a support message in which you identified yourself, or to ask any privacy question, message him there.</p>
+<p>Developer: <a href="https://t.me/vmw23">Created by: @vmw23</a> on Telegram. Install records are deleted automatically after 90 days without a sighting, as explained above. To request deletion of a support message in which you identified yourself, or to ask any privacy question, message him there.</p>
 </div>
 </main>
 </body>
