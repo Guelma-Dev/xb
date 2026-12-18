@@ -59,6 +59,22 @@ the channel and deleting/renaming the uploaded file. A short-lived
 token proxy was rejected as disproportionate new infrastructure for a
 single-owner trial channel; size+SHA-256 verification in the app still
 gates installation either way.
+Two apps share this server: the original University Meals and the pink
+«وجباتي» (app="wajabati", sent in /register, /ping and /support).
+Install and support records store an `app` field; a record with no
+(or an unknown) app value is the original app ("university-meals") —
+that covers every record written before the pink app existed and
+every old client that sends no app field. GET /stats and
+GET /admin/support filter by ?app=; with NO app parameter they show
+the original app ONLY (wajabati excluded by default), so the
+original app's admin screens — which send no app parameter — keep
+showing exactly their own numbers instead of a mixture, while the
+pink app asks for ?app=wajabati and sees only its own. An unknown
+?app= value is a 400, never a silent fallback. Announcements, the
+banner, booking health, rate limits, the support inbox cap and the
+support alert cooldown stay shared/global: one ministry backend and
+one owner serve both apps, and booking-health rows carry no app tag
+in the client contract.
 Storage: Postgres (DATABASE_URL) single-row JSONB, so stats/announcements
 survive redeploys/restarts. A local JSON file is used ONLY when
 ALLOW_FILE_STORAGE=1 is set explicitly (local dev/tests); without
@@ -96,6 +112,50 @@ FCM_TOPIC = "announcements"
 ADMIN_TOPIC = "admin-alerts"
 _lock = threading.Lock()
 INSTALL_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
+
+# ---- two apps, one server (pink «وجباتي» distinction) ----
+# Allowlist, not free text: an arbitrary app string from an
+# unauthenticated /register or /support must never fragment the
+# stats into attacker-chosen buckets. Unknown/missing values are
+# the original app, which is also what every pre-existing record
+# and old client means.
+DEFAULT_APP = "university-meals"
+KNOWN_APPS = frozenset((DEFAULT_APP, "wajabati"))
+
+
+def _clean_app(value):
+    """The known app id in `value`, or None when absent/unknown."""
+    if isinstance(value, str) and value.strip() in KNOWN_APPS:
+        return value.strip()
+    return None
+
+
+def _record_app(record):
+    """App a stored install/support record belongs to: its stored
+    `app` when known, else the original app (old records)."""
+    if isinstance(record, dict):
+        return _clean_app(record.get("app")) or DEFAULT_APP
+    return DEFAULT_APP
+
+
+def _requested_app(values):
+    """Resolve an ?app= / body `app` selector to (app, explicit, ok).
+
+    Missing/empty means the original app (explicit=False): the
+    original app's admin screens send no app parameter and must
+    keep seeing only their own stats/inbox, with wajabati excluded
+    by default. A present but unknown value is ok=False so the
+    caller answers 400 instead of silently showing the wrong app.
+    `values` is a parse_qs dict (list values) or a JSON body dict."""
+    raw = values.get("app") if isinstance(values, dict) else None
+    if isinstance(raw, list):
+        raw = raw[0] if raw else None
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return DEFAULT_APP, False, True
+    app = _clean_app(raw)
+    if app is None:
+        return None, True, False
+    return app, True, True
 
 
 def _env_int(name, default):
@@ -1343,8 +1403,12 @@ def _clean_support_line(value, cap):
                   re.sub(r"[\x00-\x1f\x7f]", " ", value)).strip()[:cap]
 
 
-def _support_unread(data):
-    return sum(1 for m in data["supportMessages"] if not m.get("read"))
+def _support_unread(data, app=None):
+    """Unread support count; app=None counts both apps (the global
+    alert/cooldown view), an app id counts only that app's inbox."""
+    return sum(1 for m in data["supportMessages"]
+               if not m.get("read")
+               and (app is None or _record_app(m) == app))
 
 
 def _thread_hash(secret):
@@ -1368,6 +1432,9 @@ def _support_admin_view(msg):
     identity is ALWAYS unverified — the admin UI must label it
     «هوية غير موثقة» and never present it as the real student."""
     view = {k: v for k, v in msg.items() if k != "threadHash"}
+    # Always explicit in the admin view, even for a pre-wajabati
+    # record that has no stored app field yet.
+    view["app"] = _record_app(msg)
     view["replies"] = _support_replies(msg)
     view["canReply"] = bool(msg.get("threadHash"))
     view["identityVerified"] = False
@@ -1522,15 +1589,27 @@ def _support_alert_retry(claim, attempt):
         timer.start()
 
 
-def _support_bulk(data, action, ids, scope):
+def _support_bulk(data, action, ids, scope, app=DEFAULT_APP,
+                  app_explicit=False):
     """transact() mutator: bulk mark-read/unread/delete (element 15)
     so a flood is cleared in one action instead of message by
     message while the 500-unread cap keeps real students out.
     Exactly one selector: an explicit id list, or a scope of
-    all/read/unread. Returns ((affected, unread), dirty)."""
+    all/read/unread. Returns ((affected, unread), dirty).
+
+    App scoping: a scope selector only ever touches `app`'s inbox
+    (default the original app, so its «delete all» can never wipe
+    wajabati messages, and wajabati sends app="wajabati" to clear
+    only its own). An explicit id list is already unambiguous, so
+    it is app-filtered only when the caller explicitly sent app.
+    The returned unread count is for `app`."""
     def selected(m):
         if ids is not None:
-            return str(m.get("id")) in ids
+            if str(m.get("id")) not in ids:
+                return False
+            return not app_explicit or _record_app(m) == app
+        if _record_app(m) != app:
+            return False
         if scope == "read":
             return bool(m.get("read"))
         if scope == "unread":
@@ -1541,14 +1620,14 @@ def _support_bulk(data, action, ids, scope):
         data["supportMessages"] = [
             m for m in data["supportMessages"] if not selected(m)]
         affected = before - len(data["supportMessages"])
-        return (affected, _support_unread(data)), affected > 0
+        return (affected, _support_unread(data, app)), affected > 0
     want = action == "read"
     affected = 0
     for m in data["supportMessages"]:
         if selected(m) and bool(m.get("read")) != want:
             m["read"] = want
             affected += 1
-    return (affected, _support_unread(data)), affected > 0
+    return (affected, _support_unread(data, app)), affected > 0
 
 
 def _support_duplicate_alert(data, now):
@@ -1603,6 +1682,12 @@ def _support_add(data, item, now):
                 return ("duplicate", alert, msg.get("id")), dirty
             if len(replies) >= SUPPORT_MAX_REPLIES:
                 return ("thread_full", None, msg.get("id")), False
+            if _clean_app(msg.get("app")) is None:
+                # Thread opened before app tagging (or by an old
+                # client): the follow-up sender is the thread
+                # owner, so their app tag is the thread's app.
+                # An already-tagged thread never flips app.
+                msg["app"] = _record_app(item)
             replies.append({"id": item["id"], "from": "student",
                             "text": item["text"], "at": item["at"]})
             msg["replies"] = replies
@@ -1629,6 +1714,7 @@ def _support_add(data, item, now):
     if recent >= SUPPORT_GLOBAL_PER_HOUR:
         return ("rate", None, item["id"]), dirty
     item.setdefault("replies", [])
+    item["app"] = _record_app(item)
     item["lastAt"] = item["at"]
     messages.append(item)
     return ("stored", _claim_support_alert(data, now), item["id"]), True
@@ -2320,6 +2406,17 @@ class Handler(BaseHTTPRequestHandler):
             # page of one — never cut mid-message.
             query = urllib.parse.parse_qs(
                 urllib.parse.urlparse(self.path).query)
+            # ?app=wajabati is the pink inbox; no app parameter is
+            # the original app's inbox only (wajabati excluded by
+            # default, see module docstring). Filtering happens
+            # before pagination so limit/offset/total/unread all
+            # describe the selected app's inbox.
+            app, _explicit, app_ok = _requested_app(query)
+            if not app_ok:
+                return self.reply(400, {"error": "bad_app"})
+            messages = [m for m in messages
+                        if isinstance(m, dict)
+                        and _record_app(m) == app]
             limit = _safe_int(query.get("limit", [""])[0],
                               1, SUPPORT_PAGE_MAX) \
                 if query.get("limit") else SUPPORT_PAGE_DEFAULT
@@ -2341,6 +2438,7 @@ class Handler(BaseHTTPRequestHandler):
             next_offset = offset + len(items)
             has_more = next_offset < len(ordered)
             return self.reply(200, {
+                "app": app,
                 "messages": items,
                 "unread": sum(1 for m in messages
                               if not m.get("read")),
@@ -2353,13 +2451,31 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/stats":
             if not self.admin_guard():
                 return
+            # ?app=wajabati is the pink app's stats; no app
+            # parameter is the original app only (wajabati
+            # excluded by default, see module docstring), so the
+            # original admin screen keeps its own numbers.
+            # Install-derived figures and supportUnread follow the
+            # selected app; bookingHealth/banner/announcements
+            # stay shared (no app tag in the client contract).
+            app, _explicit, app_ok = _requested_app(
+                urllib.parse.parse_qs(
+                    urllib.parse.urlparse(self.path).query))
+            if not app_ok:
+                return self.reply(400, {"error": "bad_app"})
             data = load_cached()
             expiry_cut = time.time() - EXPIRY_DAYS * 86400
-            installs = [inst for inst in data["installs"].values()
-                        if isinstance(inst, dict)
-                        and (_ts_of(inst.get("lastSeen")
-                                    or inst.get("firstSeen")) or 0)
-                        >= expiry_cut]
+            live_installs = [
+                inst for inst in data["installs"].values()
+                if isinstance(inst, dict)
+                and (_ts_of(inst.get("lastSeen")
+                            or inst.get("firstSeen")) or 0)
+                >= expiry_cut]
+            installs_by_app = {DEFAULT_APP: 0, "wajabati": 0}
+            for inst in live_installs:
+                installs_by_app[_record_app(inst)] += 1
+            installs = [inst for inst in live_installs
+                        if _record_app(inst) == app]
             today = datetime.now(ALGIERS).date()
             week_ago = time.time() - 7 * 86400
             versions, wilayas, residences_raw = {}, {}, {}
@@ -2433,6 +2549,8 @@ class Handler(BaseHTTPRequestHandler):
             if unknown_res > 0:
                 residences["غير معروفة بعد"] = unknown_res
             return self.reply(200, {
+                "app": app,
+                "installsByApp": installs_by_app,
                 "bookingHealth": {"today": hsum(1), "week": hsum(7),
                                   "lastErrors": [{"error": k, "count": v}
                                                  for k, v in last_errors]},
@@ -2444,7 +2562,7 @@ class Handler(BaseHTTPRequestHandler):
                 "wilayas": wilayas,
                 "residences": residences,
                 "announcements": len(data["announcements"]),
-                "supportUnread": _support_unread(data),
+                "supportUnread": _support_unread(data, app),
             })
         return self.reply(404, {"error": "not_found"})
 
@@ -2471,6 +2589,16 @@ class Handler(BaseHTTPRequestHandler):
             if body.get("residence"):
                 updates["residence"] = str(
                     body["residence"]).strip()[:120]
+            # App tag: only an explicit known value updates the
+            # record (wajabati sends app="wajabati" on every
+            # register/ping). A ping with no/unknown app — every
+            # old client — must not flip a wajabati record back to
+            # the original app; a brand-new record defaults to
+            # the original app in the mutator below, and old
+            # records without the field read as the original app.
+            sent_app = _clean_app(body.get("app"))
+            if sent_app is not None:
+                updates["app"] = sent_app
             # Ping-skip (element 20): a known install pinging with
             # unchanged fields and a recent lastSeen needs no DB
             # round-trip at all — stats freshness within hours is
@@ -2562,6 +2690,11 @@ class Handler(BaseHTTPRequestHandler):
                     is_new = False
                 inst["lastSeen"] = ts_iso
                 inst.update(updates)
+                # Store the app tag explicitly: wajabati when the
+                # client sent it, the original app for a new/old
+                # record with no known tag. A known stored tag is
+                # kept when this ping sent no app field.
+                inst["app"] = _record_app(inst)
                 return (True, alert, is_new, evicted,
                         dict(inst)), True
 
@@ -2877,7 +3010,11 @@ class Handler(BaseHTTPRequestHandler):
             client_id = str(body.get("clientId", ""))
             item = {"id": client_id if INSTALL_ID_RE.match(client_id)
                     else uuid.uuid4().hex,
-                    "text": text, "at": now_iso(), "read": False}
+                    "text": text, "at": now_iso(), "read": False,
+                    # wajabati sends app="wajabati"; no/unknown app
+                    # is the original app. This tags the inbox the
+                    # message lands in, never the student's identity.
+                    "app": _clean_app(body.get("app")) or DEFAULT_APP}
             secret = str(body.get("threadId", ""))
             if THREAD_SECRET_RE.match(secret):
                 item["threadHash"] = _thread_hash(secret)
@@ -2981,44 +3118,67 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/admin/support/read":
             if not self.admin_guard():
                 return
+            # Optional body app="wajabati" scopes the action and
+            # the returned unread count to that inbox; without it
+            # the id alone selects the message (ids are unique
+            # across both apps) and unread is the original app's,
+            # matching GET /admin/support with no app parameter.
+            app, app_explicit, app_ok = _requested_app(body)
+            if not app_ok:
+                return self.reply(400, {"error": "bad_app"})
             target = str(body.get("id", ""))
             want_read = body.get("read", True) is not False
 
             def mutate(data):
                 for m in data["supportMessages"]:
-                    if str(m.get("id")) == target:
+                    if str(m.get("id")) == target and (
+                            not app_explicit
+                            or _record_app(m) == app):
                         changed = bool(m.get("read")) != want_read
                         m["read"] = want_read
-                        return (True, _support_unread(data)), changed
-                return (False, _support_unread(data)), False
+                        return ((True, _support_unread(data, app)),
+                                changed)
+                return (False, _support_unread(data, app)), False
 
             found, unread = transact(mutate)
             return self.reply(200, {"ok": True, "found": found,
-                                    "unread": unread})
+                                    "app": app, "unread": unread})
         if path == "/admin/support/delete":
             if not self.admin_guard():
                 return
+            app, app_explicit, app_ok = _requested_app(body)
+            if not app_ok:
+                return self.reply(400, {"error": "bad_app"})
             target = str(body.get("id", ""))
 
             def mutate(data):
                 before = len(data["supportMessages"])
                 data["supportMessages"] = [
                     m for m in data["supportMessages"]
-                    if str(m.get("id")) != target]
+                    if not (str(m.get("id")) == target and (
+                        not app_explicit
+                        or _record_app(m) == app))]
                 deleted = len(data["supportMessages"]) < before
-                return (deleted, _support_unread(data)), deleted
+                return (deleted, _support_unread(data, app)), deleted
 
             deleted, unread = transact(mutate)
             return self.reply(200, {"ok": True, "deleted": deleted,
-                                    "unread": unread})
+                                    "app": app, "unread": unread})
         if path == "/admin/support/bulk":
             # Element 15: one-action flood cleanup. Selector is an
             # explicit ids list OR scope all/read/unread; action is
             # delete/read/unread. allow_shrink: deleting every
             # support message on purpose must not trip the
-            # catastrophic-wipe guard that protects stats.
+            # catastrophic-wipe guard that protects stats. A scope
+            # selector is confined to one app's inbox: body
+            # app="wajabati" for the pink inbox, no app for the
+            # original app's — one app's «delete all» can never
+            # wipe the other app's messages.
             if not self.admin_guard():
                 return
+            app, app_explicit, app_ok = _requested_app(body)
+            if not app_ok:
+                return self.reply(400, {"error": "bad_app"})
             action = str(body.get("action", ""))
             if action not in ("delete", "read", "unread"):
                 return self.reply(400, {"error": "bad_action"})
@@ -3032,10 +3192,11 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 return self.reply(400, {"error": "selector_required"})
             affected, unread = transact(
-                lambda data: _support_bulk(data, action, ids, scope),
+                lambda data: _support_bulk(
+                    data, action, ids, scope, app, app_explicit),
                 allow_shrink=True)
             return self.reply(200, {"ok": True, "affected": affected,
-                                    "unread": unread})
+                                    "app": app, "unread": unread})
         return self.reply(404, {"error": "not_found"})
 
 
