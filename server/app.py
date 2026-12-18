@@ -110,6 +110,24 @@ ALLOW_FILE_STORAGE = os.environ.get(
 ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "")
 FCM_TOPIC = "announcements"
 ADMIN_TOPIC = "admin-alerts"
+
+# ---- bridge to the sister app server (owner-ordered 2026-12-18) ----
+# The two servers/DBs stay separate; the bridge carries ONLY:
+# wajabati support conversations -> original admin inbox (labelled
+# app="wajabati", source="wajabati"), admin replies back to the
+# wajabati server, and original announcements -> wajabati server.
+# Authenticated by a shared secret header; disabled unless both
+# BRIDGE_SECRET and BRIDGE_PEER_URL are set. Direction flags keep
+# it one-way each: wajabati forwards support, original forwards
+# announcements and merges the mirrored inbox into its default view.
+BRIDGE_SECRET = os.environ.get("BRIDGE_SECRET", "")
+BRIDGE_PEER_URL = os.environ.get("BRIDGE_PEER_URL", "").rstrip("/")
+BRIDGE_FORWARD_SUPPORT = os.environ.get(
+    "BRIDGE_FORWARD_SUPPORT", "").strip() in ("1", "true", "yes")
+BRIDGE_FORWARD_ANNOUNCEMENTS = os.environ.get(
+    "BRIDGE_FORWARD_ANNOUNCEMENTS", "").strip() in ("1", "true", "yes")
+BRIDGE_MERGE_INBOX = os.environ.get(
+    "BRIDGE_MERGE_INBOX", "").strip() in ("1", "true", "yes")
 _lock = threading.Lock()
 INSTALL_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
 
@@ -1748,6 +1766,156 @@ def _support_admin_reply(data, target_id, reply):
     return ("not_found", None), False
 
 
+# ---- bridge helpers (see BRIDGE_* env above) ----
+
+def _bridge_enabled():
+    return bool(BRIDGE_SECRET and BRIDGE_PEER_URL
+                and (BRIDGE_PEER_URL.startswith("https://")
+                     or (os.environ.get("BRIDGE_ALLOW_HTTP") == "1"
+                         and BRIDGE_PEER_URL.startswith(
+                             "http://127.0.0.1"))))
+
+
+def _bridge_post(path, payload):
+    """POST to the peer server with retries (free-tier cold start
+    can take ~50s; the caller runs this on a daemon thread, never
+    on a student/admin request path). Returns True on 2xx."""
+    if not _bridge_enabled():
+        return False
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    for attempt, delay in enumerate((0, 5, 20, 60)):
+        if delay:
+            time.sleep(delay)
+        try:
+            req = urllib.request.Request(
+                BRIDGE_PEER_URL + path, data=body, method="POST")
+            req.add_header("Content-Type", "application/json")
+            req.add_header("X-Bridge-Secret", BRIDGE_SECRET)
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                if 200 <= resp.status < 300:
+                    return True
+        except Exception as exc:
+            print("bridge %s attempt %d failed: %s"
+                  % (path, attempt, type(exc).__name__),
+                  file=sys.stderr, flush=True)
+    return False
+
+
+def _bridge_async(path, payload):
+    if _bridge_enabled():
+        threading.Thread(target=_bridge_post, args=(path, payload),
+                         daemon=True).start()
+
+
+def _bridge_snapshot(msg):
+    snap = {k: msg.get(k) for k in
+            ("id", "text", "at", "lastAt", "read", "name",
+             "matricule", "version", "threadHash")
+            if msg.get(k) not in (None, "")}
+    snap["read"] = bool(msg.get("read"))
+    snap["replies"] = [dict(r) for r in _support_replies(msg)
+                       if isinstance(r, dict)]
+    return snap
+
+
+def _bridge_forward_support(root_id):
+    """Mirror one wajabati conversation to the original server."""
+    if not (BRIDGE_FORWARD_SUPPORT and _bridge_enabled()):
+        return
+    def work():
+        for msg in load_section("supportMessages"):
+            if isinstance(msg, dict) \
+                    and str(msg.get("id")) == str(root_id):
+                _bridge_post("/bridge/support",
+                             {"message": _bridge_snapshot(msg)})
+                return
+    threading.Thread(target=work, daemon=True).start()
+
+
+def _bridge_forward_reply(root_id, reply):
+    _bridge_async("/bridge/support-reply",
+                  {"rootId": str(root_id), "reply": dict(reply)})
+
+
+def _bridge_forward_read(root_id, read):
+    _bridge_async("/bridge/support-read",
+                  {"rootId": str(root_id), "read": bool(read)})
+
+
+def _bridge_forward_announcement(item):
+    if BRIDGE_FORWARD_ANNOUNCEMENTS and not item.get("bridgedFrom"):
+        _bridge_async("/bridge/announcement",
+                      {"announcement": dict(item)})
+
+
+def _bridge_receive_support(data, snap, now):
+    """transact mutator: upsert the mirrored wajabati conversation.
+    Returns ((status, alert_unread), dirty). The mirror is tagged
+    app=wajabati/source=wajabati so stats stay separate and the
+    admin UI can label it; installs/health are never bridged."""
+    root_id = str(snap.get("id") or "")
+    if not root_id:
+        return ("bad", None), False
+    mirror_id = "wj-bridge-" + root_id
+    replies = [r for r in snap.get("replies", [])
+               if isinstance(r, dict)][:SUPPORT_MAX_REPLIES]
+    for msg in data["supportMessages"]:
+        if str(msg.get("id")) == mirror_id:
+            newer = str(snap.get("lastAt") or "") > str(
+                msg.get("lastAt") or "")
+            was_read = bool(msg.get("read"))
+            msg.update({"text": snap.get("text", msg.get("text", "")),
+                        "at": snap.get("at", msg.get("at", "")),
+                        "lastAt": snap.get("lastAt", msg.get("lastAt", "")),
+                        "replies": replies,
+                        "app": "wajabati", "source": "wajabati",
+                        "bridgeRootId": root_id})
+            for k in ("name", "matricule", "version", "threadHash"):
+                if snap.get(k):
+                    msg[k] = snap[k]
+            # A follow-up (newer activity, unread at source) makes
+            # the mirror unread again; an unchanged snapshot never
+            # resurrects a message the admin already read here.
+            msg["read"] = False if (newer and not snap.get("read")) \
+                else (was_read or bool(snap.get("read")))
+            alert = _claim_support_alert(data, now) \
+                if newer and not msg["read"] else None
+            return ("updated", alert), True
+    item = {"id": mirror_id, "text": snap.get("text", ""),
+            "at": snap.get("at", now_iso()),
+            "lastAt": snap.get("lastAt", snap.get("at", now_iso())),
+            "read": bool(snap.get("read")), "app": "wajabati",
+            "source": "wajabati", "bridgeRootId": root_id,
+            "replies": replies}
+    for k in ("name", "matricule", "version", "threadHash"):
+        if snap.get(k):
+            item[k] = snap[k]
+    data["supportMessages"].append(item)
+    alert = _claim_support_alert(data, now) if not item["read"] else None
+    return ("stored", alert), True
+
+
+def _bridge_receive_reply(data, root_id, reply):
+    """transact mutator on the SOURCE (wajabati) server: append the
+    admin reply written in the original app. Returns
+    ((status, thread_hash), dirty)."""
+    for msg in data["supportMessages"]:
+        if str(msg.get("id")) != str(root_id):
+            continue
+        replies = _support_replies(msg)
+        if any(str(r.get("id")) == str(reply.get("id"))
+               for r in replies if isinstance(r, dict)):
+            return ("duplicate", msg.get("threadHash")), False
+        if len(replies) >= SUPPORT_MAX_REPLIES:
+            return ("thread_full", None), False
+        replies.append(reply)
+        msg["replies"] = replies
+        msg["read"] = True
+        msg["lastAt"] = reply.get("at", now_iso())
+        return ("ok", msg.get("threadHash")), True
+    return ("not_found", None), False
+
+
 def _announcement_due_at(item, now):
     """When this announcement next needs the sender, or None.
     Covers scheduled items, immediate items whose push is still
@@ -2414,9 +2582,17 @@ class Handler(BaseHTTPRequestHandler):
             app, _explicit, app_ok = _requested_app(query)
             if not app_ok:
                 return self.reply(400, {"error": "bad_app"})
-            messages = [m for m in messages
-                        if isinstance(m, dict)
-                        and _record_app(m) == app]
+            if BRIDGE_MERGE_INBOX and not _explicit:
+                # Owner's unified inbox: own messages + mirrored
+                # wajabati conversations (each labelled by its app/
+                # source fields). Stats/installs stay separate;
+                # ?app=wajabati still selects the pink inbox alone.
+                messages = [m for m in messages
+                            if isinstance(m, dict)]
+            else:
+                messages = [m for m in messages
+                            if isinstance(m, dict)
+                            and _record_app(m) == app]
             limit = _safe_int(query.get("limit", [""])[0],
                               1, SUPPORT_PAGE_MAX) \
                 if query.get("limit") else SUPPORT_PAGE_DEFAULT
@@ -2562,7 +2738,10 @@ class Handler(BaseHTTPRequestHandler):
                 "wilayas": wilayas,
                 "residences": residences,
                 "announcements": len(data["announcements"]),
-                "supportUnread": _support_unread(data, app),
+                "supportUnread": _support_unread(
+                    data, None if (BRIDGE_MERGE_INBOX
+                                   and app == DEFAULT_APP)
+                    else app),
             })
         return self.reply(404, {"error": "not_found"})
 
@@ -2971,6 +3150,7 @@ class Handler(BaseHTTPRequestHandler):
 
             stored_item = transact(mutate)
             _wake_scheduler()
+            _bridge_forward_announcement(stored_item)
             if scheduled:
                 return self.reply(200, {"ok": True, "scheduled": True,
                                         "fcmSent": False,
@@ -3052,6 +3232,7 @@ class Handler(BaseHTTPRequestHandler):
                              "id": root_id})
             if alert:
                 _support_alert_push_async(alert, claim_at)
+            _bridge_forward_support(root_id)
             return
         if path == "/support/replies":
             # Element 13: the phone presents the conversation secrets
@@ -3096,9 +3277,15 @@ class Handler(BaseHTTPRequestHandler):
             reply = {"id": reply_id if INSTALL_ID_RE.match(reply_id)
                      else uuid.uuid4().hex,
                      "from": "admin", "text": text, "at": now_iso()}
+            _target = str(body.get("id", ""))
+            _bridge_root = None
+            for _m in load_section("supportMessages"):
+                if isinstance(_m, dict) and str(_m.get("id")) == _target:
+                    _bridge_root = _m.get("bridgeRootId")
+                    break
             status, thread_hash = transact(
                 lambda data: _support_admin_reply(
-                    data, str(body.get("id", "")), reply))
+                    data, _target, reply))
             if status == "not_found":
                 return self.reply(404, {"error": "not_found"})
             if status == "no_channel":
@@ -3114,6 +3301,8 @@ class Handler(BaseHTTPRequestHandler):
                              "duplicate": status == "duplicate"})
             if status == "ok" and thread_hash:
                 _reply_push_async(reply["id"], thread_hash)
+            if status == "ok" and _bridge_root:
+                _bridge_forward_reply(_bridge_root, reply)
             return
         if path == "/admin/support/read":
             if not self.admin_guard():
@@ -3141,6 +3330,9 @@ class Handler(BaseHTTPRequestHandler):
                 return (False, _support_unread(data, app)), False
 
             found, unread = transact(mutate)
+            if found and target.startswith("wj-bridge-"):
+                _bridge_forward_read(target[len("wj-bridge-"):],
+                                     want_read)
             return self.reply(200, {"ok": True, "found": found,
                                     "app": app, "unread": unread})
         if path == "/admin/support/delete":
@@ -3197,6 +3389,84 @@ class Handler(BaseHTTPRequestHandler):
                 allow_shrink=True)
             return self.reply(200, {"ok": True, "affected": affected,
                                     "app": app, "unread": unread})
+        if path.startswith("/bridge/"):
+            # Server-to-server bridge; shared-secret header only,
+            # generic 401 otherwise (no oracle).
+            import hmac as _hmac
+            given = self.headers.get("X-Bridge-Secret", "")
+            if not BRIDGE_SECRET or not _hmac.compare_digest(
+                    given, BRIDGE_SECRET):
+                return self.reply(401, {"error": "unauthorized"})
+            if path == "/bridge/support":
+                snap = body.get("message")
+                if not isinstance(snap, dict) or not snap.get("id"):
+                    return self.reply(400, {"error": "message_required"})
+                claim_at = time.time()
+                status, alert = transact(
+                    lambda data: _bridge_receive_support(
+                        data, snap, claim_at))
+                self.reply(200, {"ok": True, "status": status})
+                if alert:
+                    _support_alert_push_async(alert, claim_at)
+                return
+            if path == "/bridge/support-reply":
+                reply = body.get("reply")
+                if not isinstance(reply, dict) or not reply.get("text"):
+                    return self.reply(400, {"error": "reply_required"})
+                clean_reply = {
+                    "id": str(reply.get("id") or uuid.uuid4().hex),
+                    "from": "admin",
+                    "text": _clean_support_text(reply.get("text")),
+                    "at": str(reply.get("at") or now_iso())}
+                status, thread_hash = transact(
+                    lambda data: _bridge_receive_reply(
+                        data, str(body.get("rootId", "")), clean_reply))
+                self.reply(200, {"ok": True, "status": status})
+                if status == "ok" and thread_hash:
+                    _reply_push_async(clean_reply["id"], thread_hash)
+                return
+            if path == "/bridge/support-read":
+                root_id = str(body.get("rootId", ""))
+                want = body.get("read", True) is not False
+                def _mut(data):
+                    for m in data["supportMessages"]:
+                        if str(m.get("id")) == root_id:
+                            changed = bool(m.get("read")) != want
+                            m["read"] = want
+                            return True, changed
+                    return False, False
+                found = transact(_mut)
+                return self.reply(200, {"ok": True, "found": found})
+            if path == "/bridge/announcement":
+                ann = body.get("announcement")
+                if not isinstance(ann, dict) or not ann.get("title"):
+                    return self.reply(400,
+                                      {"error": "announcement_required"})
+                item = {"id": "bridge-" + str(ann.get("id")),
+                        "bridgeId": str(ann.get("id")),
+                        "bridgedFrom": "university-meals",
+                        "title": str(ann.get("title"))[:120],
+                        "body": str(ann.get("body", ""))[:1000],
+                        "at": str(ann.get("at") or now_iso()),
+                        "status": ann.get("status")
+                        if ann.get("status") in ("scheduled", "sent")
+                        else "sent",
+                        "pushStatus": "pending",
+                        "nextAttemptAt": now_iso()}
+                if item["status"] == "scheduled" and ann.get("sendAt"):
+                    item["sendAt"] = str(ann["sendAt"])
+                    item.pop("nextAttemptAt", None)
+                def _mut_ann(data):
+                    for existing in data["announcements"]:
+                        if existing.get("bridgeId") == item["bridgeId"]:
+                            return "duplicate", False
+                    data["announcements"].append(item)
+                    data["announcements"] = data["announcements"][-50:]
+                    return "stored", True
+                status = transact(_mut_ann)
+                _wake_scheduler()
+                return self.reply(200, {"ok": True, "status": status})
+            return self.reply(404, {"error": "not_found"})
         return self.reply(404, {"error": "not_found"})
 
 
