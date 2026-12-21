@@ -128,6 +128,19 @@ BRIDGE_FORWARD_ANNOUNCEMENTS = os.environ.get(
     "BRIDGE_FORWARD_ANNOUNCEMENTS", "").strip() in ("1", "true", "yes")
 BRIDGE_MERGE_INBOX = os.environ.get(
     "BRIDGE_MERGE_INBOX", "").strip() in ("1", "true", "yes")
+# Item 39: failed bridge auth is slowed like admin auth (correct
+# secret checked first, never throttled); a legitimate full-thread
+# snapshot (50 replies x 1000 Arabic chars) exceeds the generic
+# 64 KB body cap, so authenticated bridge support gets its own
+# bounded limit instead of silently stopping the mirror (item 44).
+try:
+    BRIDGE_FAIL_DELAY_S = float(os.environ.get(
+        "BRIDGE_FAIL_DELAY_S", "1.0") or 0)
+except ValueError:
+    BRIDGE_FAIL_DELAY_S = 1.0
+BRIDGE_BODY_MAX_BYTES = 256 * 1024
+BRIDGE_TOMBSTONE_MAX = 1000
+BRIDGE_TOMBSTONE_DAYS = 30
 _lock = threading.Lock()
 INSTALL_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
 
@@ -244,6 +257,14 @@ ADMIN_GLOBAL_FAIL_ALERT = _env_int("ADMIN_GLOBAL_FAIL_ALERT", 20)
 ADMIN_FAIL_ALERT_COOLDOWN_S = _env_int("ADMIN_FAIL_ALERT_COOLDOWN_S", 3600)
 SCHEDULED_RETRY_BASE_S = 60
 SCHEDULED_RETRY_MAX_S = 3600
+# Item 41: FCM topic messages are capped at 2048 bytes on the wire.
+# Title+body travel twice (notification + data, the client contract),
+# so the byte budget — not the 120/1000 char caps — is what decides
+# whether an Arabic announcement can ever be pushed. Creation
+# rejects over-budget text explicitly instead of storing a poison
+# item that retries hourly forever; retries are capped too.
+FCM_TOPIC_MAX_BYTES = 2048
+ANNOUNCE_MAX_ATTEMPTS = _env_int("ANNOUNCE_MAX_ATTEMPTS", 8)
 SEND_CLAIM_STALE_S = 600   # a "sending" claim older than this is reclaimable
 MAX_SEND_AT_AHEAD_S = 366 * 86400
 # ---- support inbox tunables (element 10, 2.7.0) ----
@@ -267,6 +288,11 @@ SUPPORT_ALERT_COOLDOWN_S = _env_int("SUPPORT_ALERT_COOLDOWN_S", 300)
 SUPPORT_PAGE_DEFAULT = 50
 SUPPORT_PAGE_MAX = 100
 SUPPORT_PAGE_BYTES = _env_int("SUPPORT_PAGE_BYTES", 256 * 1024)
+# Item 33: /support/replies gets the same encoded-byte budget
+# discipline as the admin inbox page, keeping the NEWEST
+# conversations (old clients ignore hasMore/nextCursor and simply
+# stop receiving an unbounded reply they silently truncated).
+SUPPORT_REPLIES_BYTES = _env_int("SUPPORT_REPLIES_BYTES", 256 * 1024)
 # A claimed alert slot is only spent once FCM actually accepts the
 # push: failures retry, and after the last failure the claim is
 # released so the next message re-alerts instead of the cooldown
@@ -358,6 +384,11 @@ def ensure(data):
     data.setdefault("lastNewInstallAlertAt", 0)
     if not isinstance(data.get("supportMessages"), list):
         data["supportMessages"] = []
+    if not isinstance(data.get("bridgeTombstones"), list):
+        # Deleted bridged conversations/announcements (items 39/44):
+        # a late snapshot retry must not resurrect what the owner
+        # deleted. Entries: {"id": root-or-ann:id, "at": epoch}.
+        data["bridgeTombstones"] = []
     data.setdefault("lastSupportAlertAt", 0)
     data.setdefault("lastPruneAt", 0)
     if not isinstance(data.get("adminUpdate"), dict):
@@ -999,6 +1030,150 @@ def _ping_known_db(install_id, fields):
     return result
 
 
+def _booking_alert_owed(health, last_alert_at, now):
+    """Distinct-failure alert claim (element 20): stamp the
+    cooldown under the lock, but recognise our own stamp on an
+    ambiguous-commit re-run so the push is still owed exactly
+    once; a failed push releases the claim (see _push_alert)
+    instead of eating it. Returns (alert, last_alert_at, claimed)."""
+    distinct = {h["install"] for h in health
+                if isinstance(h, dict) and h.get("install")
+                and h.get("outcome") == "fail"
+                and h.get("error") != "auth"
+                and (_ts_of(h.get("at")) or 0) >= now - 3600}
+    if len(distinct) < ALERT_DISTINCT_FAILS:
+        return None, last_alert_at, False
+    last = float(last_alert_at or 0)
+    if last == now:
+        return len(distinct), last, False
+    if now - last >= ALERT_COOLDOWN_S:
+        return len(distinct), now, True
+    return None, last, False
+
+
+def _booking_report_apply(health, inst, last_alert_at, row,
+                          install_id, ip, now):
+    """Pure booking-report logic (item 33 extraction): operates on
+    the health rows + the reporter's install record + alert stamp
+    only, so DB mode can run it on a projection instead of the
+    whole state blob. Returns ((stored, alert, anon_stored),
+    health, last_alert_at, dirty). Cleanup persists even when the
+    report is then shed; the anon IP counter is recorded by the
+    caller after commit (element 20 purity)."""
+    outcome, error, row_at = row["outcome"], row["error"], row["at"]
+    cut = now - 30 * 86400
+    before = len(health)
+    health = [h for h in health
+              if isinstance(h, dict)
+              and (_ts_of(h.get("at")) or 0) >= cut][-2000:]
+    cleanup = len(health) != before
+    if not isinstance(inst, dict):
+        inst = None
+    seen = (_ts_of(inst.get("lastSeen") or inst.get("firstSeen"))
+            if inst else None)
+    identified = bool(inst and seen
+                      and now - seen <= ACTIVE_DAYS * 86400)
+    ihash = _install_hash(install_id) if identified else None
+    if identified:
+        mine = [h for h in health
+                if h.get("install") == ihash
+                and (_ts_of(h.get("at")) or 0) >= now - 3600]
+        exact = any(h.get("at") == row_at for h in mine)
+        if exact or len(mine) >= REPORTS_PER_INSTALL_HOUR or any(
+                h.get("outcome") == outcome
+                and now - (_ts_of(h.get("at")) or 0)
+                < REPORT_DEDUPE_S for h in mine):
+            alert, claimed = None, False
+            dirty = cleanup
+            if outcome == "fail" and error != "auth":
+                alert, last_alert_at, claimed = _booking_alert_owed(
+                    health, last_alert_at, now)
+                dirty = dirty or claimed
+            return (exact, alert, False), health, last_alert_at, dirty
+    else:
+        # Exact-row duplicate = our ambiguous-commit re-run
+        # (row_at is fixed per request); a real second report has
+        # a different timestamp.
+        if any(h.get("anon") and h.get("at") == row_at
+               and h.get("outcome") == outcome
+               and h.get("error") == error for h in health):
+            return (True, None, False), health, last_alert_at, cleanup
+        if (_ip_count("anon_report", ip, 3600, now)
+                >= ANON_REPORTS_PER_IP_HOUR):
+            return (False, None, False), health, last_alert_at, cleanup
+    stored_row = dict(row)
+    if ihash:
+        stored_row["install"] = ihash
+    else:
+        stored_row["anon"] = True
+    health.append(stored_row)
+    health = health[-2000:]
+    alert = None
+    if identified and outcome == "fail" and error != "auth":
+        alert, last_alert_at, _claimed = _booking_alert_owed(
+            health, last_alert_at, now)
+    return (True, alert, not identified), health, last_alert_at, True
+
+
+def _booking_report_db(row, install_id, ip, now):
+    """Partial booking report (item 33): project only
+    bookingHealth + the reporter's install record + alert stamp
+    under the row lock, then jsonb_set those two keys back — the
+    installs/support blob no longer crosses Neon egress on every
+    report (the ~109-student egress cliff in the audit). Returns
+    (stored, alert, anon_stored), or None when the state row does
+    not exist yet (caller falls through to the full transact,
+    which creates it). A corrupt health section is DbUnavailable,
+    never an empty-state fallback."""
+    def work(cur):
+        cur.execute(
+            "SELECT data->'bookingHealth', "
+            "data->'installs'->%s, "
+            "COALESCE((data->>'lastAdminAlertAt')::double precision, 0), "
+            "COALESCE((data->>'_stateVersion')::bigint, 0) "
+            "FROM kv WHERE id=1 FOR UPDATE",
+            (install_id if INSTALL_ID_RE.match(install_id) else "",))
+        found = cur.fetchone()
+        if found is None:
+            if 3 in _state_row_ids(cur):
+                raise DbUnavailable("state_row_missing")
+            return None
+        health, inst, last_alert_at, version = found
+        if health is None:
+            health = []
+        if not isinstance(health, list):
+            raise DbUnavailable("state_row_corrupt")
+        result, health, last_alert_at, dirty = _booking_report_apply(
+            health, inst, float(last_alert_at or 0), row,
+            install_id, ip, now)
+        if dirty:
+            cur.execute(
+                "UPDATE kv SET data = jsonb_set("
+                "jsonb_set(jsonb_set(data, '{bookingHealth}', "
+                "%s::jsonb), '{lastAdminAlertAt}', "
+                "to_jsonb(%s::double precision)), "
+                "'{_stateVersion}', to_jsonb(COALESCE("
+                "(data->>'_stateVersion')::bigint, 0) + 1)) "
+                "WHERE id=1 "
+                "RETURNING (data->>'_stateVersion')::bigint",
+                (json.dumps(health, ensure_ascii=False),
+                 float(last_alert_at or 0)))
+            updated = cur.fetchone()
+            version = int(updated[0]) if updated else version + 1
+        return result, version, dirty
+    outcome = _db_retry(work)
+    if outcome is None:
+        return None
+    result, version, dirty = outcome
+    if dirty:
+        # Whole-state snapshot is now behind; keep its version
+        # floor so a stale read cannot regress the cache.
+        with _cache_lock:
+            if version > _cache["version"]:
+                _cache.update(json=None, at=0.0, version=version)
+    return result
+
+
 # ---- persistent global admin-failure counter (element 18) ----
 # Stored OUTSIDE the main state blob (kv row id=2 / sidecar file): a
 # guessing flood must not force a rewrite of the whole installs blob
@@ -1222,6 +1397,7 @@ _guard_lock = threading.Lock()
 _ip_hits = {}        # (bucket, ip) -> deque[timestamps]
 _ping_buckets = {}   # installId -> [tokens, updated_at]
 _admin_failures = {}  # ip -> deque[timestamps] (logging only, no lockout)
+_bridge_fail_slot = [0.0]  # next bridge-auth failure reply time (item 39)
 
 
 def _reset_guard_state(clear_persistent=True):
@@ -1232,6 +1408,7 @@ def _reset_guard_state(clear_persistent=True):
         _ip_hits.clear()
         _ping_buckets.clear()
         _admin_failures.clear()
+        _bridge_fail_slot[0] = 0.0
     with _cache_lock:
         _cache.update(json=None, at=0.0, version=-1)
         _section_cache.clear()
@@ -1400,13 +1577,21 @@ def _safe_int(value, lo, hi):
         return lo
 
 
+def _strip_surrogates(text):
+    """Drop lone UTF-16 surrogates (item 42): they cannot be encoded
+    as UTF-8, so one stored value used to 500 every later reply that
+    carried it. Valid text is untouched."""
+    return re.sub(r"[\ud800-\udfff]", "", text)
+
+
 def _clean_support_text(value):
     """Support message body: text only, control chars dropped (newlines
     kept), stripped. Returns "" for non-text/empty; caller enforces the
     length cap so an over-long message is rejected, never truncated."""
     if not isinstance(value, str):
         return ""
-    text = value.replace("\r\n", "\n").replace("\r", "\n")
+    text = _strip_surrogates(value)
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
     text = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", "", text)
     return text.strip()
 
@@ -1418,7 +1603,8 @@ def _clean_support_line(value, cap):
     if not isinstance(value, str):
         return ""
     return re.sub(r"\s+", " ",
-                  re.sub(r"[\x00-\x1f\x7f]", " ", value)).strip()[:cap]
+                  re.sub(r"[\x00-\x1f\x7f]", " ",
+                         _strip_surrogates(value))).strip()[:cap]
 
 
 def _support_unread(data, app=None):
@@ -1471,6 +1657,45 @@ def _support_student_view(msg):
                          "text": r.get("text", ""), "at": r.get("at", "")}
                         for r in _support_replies(msg)
                         if isinstance(r, dict)]}
+
+
+def _support_replies_page(conversations, budget, offset=0):
+    """Byte-budgeted page of student conversations (item 33),
+    newest activity first. Returns (page, has_more, next_offset).
+    A single oversized thread keeps its newest replies and says
+    how many older ones were trimmed (truncatedReplies) instead
+    of being cut mid-JSON by the client."""
+    ordered = sorted(
+        conversations,
+        key=lambda c: str(c.get("lastAt") or c.get("at") or ""),
+        reverse=True)
+    page = []
+    size = 0
+    index = offset
+    while index < len(ordered):
+        conv = ordered[index]
+        encoded = len(json.dumps(
+            conv, ensure_ascii=False).encode("utf-8"))
+        if page and size + encoded > budget:
+            break
+        if not page and encoded > budget:
+            conv = dict(conv)
+            replies = list(conv.get("replies") or [])
+            trimmed = 0
+            while replies and len(json.dumps(
+                    conv, ensure_ascii=False).encode(
+                        "utf-8")) > budget:
+                replies.pop(0)  # oldest first; newest survive
+                trimmed += 1
+                conv["replies"] = replies
+            if trimmed:
+                conv["truncatedReplies"] = trimmed
+            encoded = len(json.dumps(
+                conv, ensure_ascii=False).encode("utf-8"))
+        page.append(conv)
+        size += encoded
+        index += 1
+    return page, index < len(ordered), index
 
 
 def _claim_support_alert(data, now):
@@ -1620,7 +1845,10 @@ def _support_bulk(data, action, ids, scope, app=DEFAULT_APP,
     wajabati messages, and wajabati sends app="wajabati" to clear
     only its own). An explicit id list is already unambiguous, so
     it is app-filtered only when the caller explicitly sent app.
-    The returned unread count is for `app`."""
+    The returned unread count is for `app`. Also returns the
+    bridged root ids touched (items 39/44) so the caller can
+    propagate delete/read to the peer after commit; deletes are
+    tombstoned here so a late snapshot cannot resurrect them."""
     def selected(m):
         if ids is not None:
             if str(m.get("id")) not in ids:
@@ -1633,19 +1861,36 @@ def _support_bulk(data, action, ids, scope, app=DEFAULT_APP,
         if scope == "unread":
             return not m.get("read")
         return True  # scope == "all"
+    def bridge_root(m):
+        if m.get("bridgeRootId"):
+            return str(m["bridgeRootId"])
+        if BRIDGE_FORWARD_SUPPORT:
+            return str(m.get("id"))
+        return None
     if action == "delete":
+        roots = [bridge_root(m) for m in data["supportMessages"]
+                 if selected(m)]
+        roots = [r for r in roots if r]
         before = len(data["supportMessages"])
         data["supportMessages"] = [
             m for m in data["supportMessages"] if not selected(m)]
         affected = before - len(data["supportMessages"])
-        return (affected, _support_unread(data, app)), affected > 0
+        changed = affected > 0
+        for root in roots:
+            changed = _bridge_tombstone_add(
+                data, root) or changed
+        return (affected, _support_unread(data, app), roots), changed
     want = action == "read"
     affected = 0
+    roots = []
     for m in data["supportMessages"]:
         if selected(m) and bool(m.get("read")) != want:
             m["read"] = want
             affected += 1
-    return (affected, _support_unread(data, app)), affected > 0
+            root = bridge_root(m)
+            if root:
+                roots.append(root)
+    return (affected, _support_unread(data, app), roots), affected > 0
 
 
 def _support_duplicate_alert(data, now):
@@ -1767,6 +2012,18 @@ def _support_admin_reply(data, target_id, reply):
 
 
 # ---- bridge helpers (see BRIDGE_* env above) ----
+# Items 39/44 hardening: the receive side applies the SAME limits
+# and cleaning as direct support (a snapshot used to be stored
+# verbatim: 600 messages over the 500 cap, 60k-char text, arbitrary
+# threadHash redirecting the reply channel/FCM topic), deletions
+# propagate both ways with tombstones so a late retry cannot
+# resurrect a deleted conversation, stale snapshots never regress
+# a mirror, auth failures are throttled, and receive endpoints are
+# gated by the configured direction flags.
+
+_THREAD_HASH_RE = re.compile(r"^[0-9a-f]{64}$")
+_BRIDGE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
 
 def _bridge_enabled():
     return bool(BRIDGE_SECRET and BRIDGE_PEER_URL
@@ -1776,10 +2033,67 @@ def _bridge_enabled():
                              "http://127.0.0.1"))))
 
 
+def _bridge_secret_ok(given):
+    """Constant-time secret check that never 500s (item 39): header
+    bytes arrive latin-1-decoded, so re-encoding recovers the exact
+    bytes sent; compare_digest on non-ASCII str used to raise
+    TypeError and surface as a 500 instead of a generic 401."""
+    if not BRIDGE_SECRET or not isinstance(given, str):
+        return False
+    try:
+        given_b = given.encode("latin-1")
+    except UnicodeEncodeError:
+        given_b = given.encode("utf-8", "ignore")
+    return hmac.compare_digest(
+        given_b, BRIDGE_SECRET.encode("utf-8"))
+
+
+def _bridge_auth_failure_delay(now=None):
+    """Reserve a globally-spaced reply slot for a wrong bridge
+    secret (item 39), mirroring admin auth: concurrent/distributed
+    guessing cannot exceed ~1 reply per delay interval. The correct
+    secret is checked before this and is never delayed."""
+    now = time.time() if now is None else now
+    delay = max(0.0, BRIDGE_FAIL_DELAY_S)
+    if not delay:
+        return 0.0
+    with _guard_lock:
+        nxt = _bridge_fail_slot[0]
+        reply_at = max(now + delay,
+                       nxt + (delay if nxt > now else 0.0))
+        _bridge_fail_slot[0] = reply_at
+    return min(5.0, max(0.0, reply_at - now))
+
+
+def _bridge_receive_allowed(path):
+    """Direction gating (item 39): the wajabati side
+    (BRIDGE_FORWARD_SUPPORT) receives replies/read/announcements;
+    the original side (merge inbox / forward announcements)
+    receives support snapshots. Deletes flow both ways. With no
+    direction flags configured at all, auth alone gates (back-
+    compat for a peer configured before direction flags); with
+    both sides configured (local test rigs) everything is allowed."""
+    support_side = bool(BRIDGE_FORWARD_SUPPORT)
+    inbox_side = bool(BRIDGE_MERGE_INBOX
+                      or BRIDGE_FORWARD_ANNOUNCEMENTS)
+    if support_side == inbox_side:
+        return True
+    if path == "/bridge/support":
+        return inbox_side
+    if path in ("/bridge/support-reply", "/bridge/announcement",
+                "/bridge/announcement-delete"):
+        return support_side
+    # support-read / support-delete sync both ways (admin may act
+    # on either side); unknown paths fall through to 404.
+    return True
+
+
 def _bridge_post(path, payload):
     """POST to the peer server with retries (free-tier cold start
     can take ~50s; the caller runs this on a daemon thread, never
-    on a student/admin request path). Returns True on 2xx."""
+    on a student/admin request path). Returns True on 2xx.
+    Permanent 4xx (bad payload, wrong direction) is not retried;
+    429/5xx/network failures are (item 39)."""
     if not _bridge_enabled():
         return False
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -1794,6 +2108,12 @@ def _bridge_post(path, payload):
             with urllib.request.urlopen(req, timeout=60) as resp:
                 if 200 <= resp.status < 300:
                     return True
+        except urllib.error.HTTPError as exc:
+            print("bridge %s attempt %d failed: HTTP %d"
+                  % (path, attempt, exc.code),
+                  file=sys.stderr, flush=True)
+            if exc.code in (400, 401, 403, 404, 410, 413):
+                return False
         except Exception as exc:
             print("bridge %s attempt %d failed: %s"
                   % (path, attempt, type(exc).__name__),
@@ -1813,8 +2133,11 @@ def _bridge_snapshot(msg):
              "matricule", "version", "threadHash")
             if msg.get(k) not in (None, "")}
     snap["read"] = bool(msg.get("read"))
-    snap["replies"] = [dict(r) for r in _support_replies(msg)
-                       if isinstance(r, dict)]
+    # Whitelisted reply fields only: a legacy/abusive extra field
+    # must not ride the bridge into the peer's storage.
+    snap["replies"] = [
+        {k: r.get(k) for k in ("id", "from", "text", "at")}
+        for r in _support_replies(msg) if isinstance(r, dict)]
     return snap
 
 
@@ -1842,55 +2165,197 @@ def _bridge_forward_read(root_id, read):
                   {"rootId": str(root_id), "read": bool(read)})
 
 
+def _bridge_forward_delete(root_id):
+    _bridge_async("/bridge/support-delete",
+                  {"rootId": str(root_id)})
+
+
 def _bridge_forward_announcement(item):
     if BRIDGE_FORWARD_ANNOUNCEMENTS and not item.get("bridgedFrom"):
         _bridge_async("/bridge/announcement",
                       {"announcement": dict(item)})
 
 
+def _bridge_forward_announcement_delete(ann_id):
+    if BRIDGE_FORWARD_ANNOUNCEMENTS:
+        _bridge_async("/bridge/announcement-delete",
+                      {"bridgeId": str(ann_id)})
+
+
+def _bridge_tombstoned(data, key):
+    return any(isinstance(t, dict) and t.get("id") == key
+               for t in data.get("bridgeTombstones", []))
+
+
+def _bridge_tombstone_add(data, key, now=None):
+    """Record a bridged deletion (pure mutator helper): pruned to
+    BRIDGE_TOMBSTONE_DAYS / BRIDGE_TOMBSTONE_MAX so the list itself
+    cannot grow without bound. Returns True if state changed."""
+    now = time.time() if now is None else now
+    cut = now - BRIDGE_TOMBSTONE_DAYS * 86400
+    kept = [t for t in data.get("bridgeTombstones", [])
+            if isinstance(t, dict) and t.get("id") != key
+            and float(t.get("at") or 0) >= cut]
+    kept.append({"id": key, "at": now})
+    kept = kept[-BRIDGE_TOMBSTONE_MAX:]
+    changed = kept != data.get("bridgeTombstones")
+    data["bridgeTombstones"] = kept
+    return changed
+
+
+def _clamp_bridge_ts(value, now):
+    """Parse an ISO timestamp, clamped to not-far-future so a bogus
+    snapshot cannot pin a mirror at the top of the inbox forever.
+    Returns (iso, epoch) or (None, None)."""
+    ts = _ts_of(value)
+    if ts is None:
+        return None, None
+    if ts > now + 300:
+        ts = now
+    return (datetime.fromtimestamp(ts, timezone.utc).isoformat(), ts)
+
+
+def _clean_bridge_reply(raw, now):
+    """One bridged reply under direct-support limits, or None."""
+    if not isinstance(raw, dict):
+        return None
+    if raw.get("from") not in ("student", "admin"):
+        return None
+    text = _clean_support_text(raw.get("text"))
+    if not text or len(text) > SUPPORT_TEXT_MAX:
+        return None
+    rid = raw.get("id")
+    if not isinstance(rid, str) or not INSTALL_ID_RE.match(rid):
+        return None
+    at_iso, _ts = _clamp_bridge_ts(raw.get("at"), now)
+    if at_iso is None:
+        return None
+    return {"id": rid, "from": raw["from"], "text": text,
+            "at": at_iso}
+
+
+def _clean_bridge_snapshot(snap, now):
+    """Validate/clean an incoming support snapshot to exactly the
+    direct-support contract (items 39/44), or None to reject whole:
+    bounded id, text 1..SUPPORT_TEXT_MAX, at most
+    SUPPORT_MAX_REPLIES valid replies, identity lines capped,
+    threadHash only as a real SHA-256 hex (an arbitrary value used
+    to redirect the reply channel and FCM topic; a malformed one
+    is dropped, never stored)."""
+    if not isinstance(snap, dict):
+        return None
+    root_id = snap.get("id")
+    if not isinstance(root_id, str) \
+            or not INSTALL_ID_RE.match(root_id):
+        return None
+    text = _clean_support_text(snap.get("text"))
+    if not text or len(text) > SUPPORT_TEXT_MAX:
+        return None
+    at_iso, at_ts = _clamp_bridge_ts(snap.get("at"), now)
+    if at_iso is None:
+        return None
+    last_iso, last_ts = _clamp_bridge_ts(
+        snap.get("lastAt") or snap.get("at"), now)
+    if last_iso is None or last_ts < at_ts:
+        last_iso, last_ts = at_iso, at_ts
+    raw_replies = snap.get("replies", [])
+    if not isinstance(raw_replies, list) \
+            or len(raw_replies) > SUPPORT_MAX_REPLIES:
+        return None
+    replies = []
+    for raw in raw_replies:
+        reply = _clean_bridge_reply(raw, now)
+        if reply is None:
+            return None
+        replies.append(reply)
+    clean = {"id": root_id, "text": text, "at": at_iso,
+             "lastAt": last_iso, "lastTs": last_ts,
+             "read": snap.get("read") is True,
+             "replies": replies}
+    name = _clean_support_line(snap.get("name"), 120)
+    if name:
+        clean["name"] = name
+    matricule = re.sub(r"[^A-Za-z0-9_-]", "",
+                       _clean_support_line(
+                           snap.get("matricule"), 64))[:32]
+    if matricule:
+        clean["matricule"] = matricule
+    version = _clean_support_line(snap.get("version"), 20)
+    if version:
+        clean["version"] = version
+    thread_hash = snap.get("threadHash")
+    if isinstance(thread_hash, str) \
+            and _THREAD_HASH_RE.match(thread_hash):
+        clean["threadHash"] = thread_hash
+    return clean
+
+
 def _bridge_receive_support(data, snap, now):
     """transact mutator: upsert the mirrored wajabati conversation.
-    Returns ((status, alert_unread), dirty). The mirror is tagged
-    app=wajabati/source=wajabati so stats stay separate and the
-    admin UI can label it; installs/health are never bridged."""
-    root_id = str(snap.get("id") or "")
-    if not root_id:
+    Returns ((status, alert_unread), dirty); status stored /
+    updated / stale / deleted / inbox_full / bad. The mirror is
+    tagged app=wajabati/source=wajabati so stats stay separate and
+    the admin UI can label it; installs/health are never bridged.
+    Same stored cap as direct support (oldest READ evicted first,
+    unread-full refuses loudly), stale snapshots never regress the
+    mirror, tombstoned conversations stay deleted, and an existing
+    threadHash is never redirected by a later snapshot."""
+    clean = _clean_bridge_snapshot(snap, now)
+    if clean is None:
         return ("bad", None), False
+    root_id = clean["id"]
+    if _bridge_tombstoned(data, root_id):
+        return ("deleted", None), False
     mirror_id = "wj-bridge-" + root_id
-    replies = [r for r in snap.get("replies", [])
-               if isinstance(r, dict)][:SUPPORT_MAX_REPLIES]
     for msg in data["supportMessages"]:
-        if str(msg.get("id")) == mirror_id:
-            newer = str(snap.get("lastAt") or "") > str(
-                msg.get("lastAt") or "")
-            was_read = bool(msg.get("read"))
-            msg.update({"text": snap.get("text", msg.get("text", "")),
-                        "at": snap.get("at", msg.get("at", "")),
-                        "lastAt": snap.get("lastAt", msg.get("lastAt", "")),
-                        "replies": replies,
-                        "app": "wajabati", "source": "wajabati",
-                        "bridgeRootId": root_id})
-            for k in ("name", "matricule", "version", "threadHash"):
-                if snap.get(k):
-                    msg[k] = snap[k]
-            # A follow-up (newer activity, unread at source) makes
-            # the mirror unread again; an unchanged snapshot never
-            # resurrects a message the admin already read here.
-            msg["read"] = False if (newer and not snap.get("read")) \
-                else (was_read or bool(snap.get("read")))
-            alert = _claim_support_alert(data, now) \
-                if newer and not msg["read"] else None
-            return ("updated", alert), True
-    item = {"id": mirror_id, "text": snap.get("text", ""),
-            "at": snap.get("at", now_iso()),
-            "lastAt": snap.get("lastAt", snap.get("at", now_iso())),
-            "read": bool(snap.get("read")), "app": "wajabati",
+        if str(msg.get("id")) != mirror_id:
+            continue
+        existing_ts = _ts_of(msg.get("lastAt") or msg.get("at")) or 0
+        if clean["lastTs"] < existing_ts or (
+                clean["lastTs"] == existing_ts
+                and len(clean["replies"])
+                < len(_support_replies(msg))):
+            return ("stale", None), False
+        newer = clean["lastTs"] > existing_ts
+        was_read = bool(msg.get("read"))
+        msg.update({"text": clean["text"], "at": clean["at"],
+                    "lastAt": clean["lastAt"],
+                    "replies": clean["replies"],
+                    "app": "wajabati", "source": "wajabati",
+                    "bridgeRootId": root_id})
+        for k in ("name", "matricule", "version"):
+            if clean.get(k):
+                msg[k] = clean[k]
+        if clean.get("threadHash") and not msg.get("threadHash"):
+            msg["threadHash"] = clean["threadHash"]
+        # A follow-up (newer activity, unread at source) makes the
+        # mirror unread again; an unchanged snapshot never
+        # resurrects a message the admin already read here.
+        msg["read"] = False if (newer and not clean["read"]) \
+            else (was_read or clean["read"])
+        alert = _claim_support_alert(data, now) \
+            if newer and not msg["read"] else None
+        return ("updated", alert), True
+    # New mirror: same room-making as _support_add.
+    messages = data["supportMessages"]
+    dirty = False
+    while len(messages) >= SUPPORT_MAX_STORED:
+        oldest_read = next((i for i, m in enumerate(messages)
+                            if isinstance(m, dict) and m.get("read")),
+                           None)
+        if oldest_read is None:
+            return ("inbox_full", None), dirty
+        del messages[oldest_read]
+        dirty = True
+    item = {"id": mirror_id, "text": clean["text"],
+            "at": clean["at"], "lastAt": clean["lastAt"],
+            "read": clean["read"], "app": "wajabati",
             "source": "wajabati", "bridgeRootId": root_id,
-            "replies": replies}
+            "replies": clean["replies"]}
     for k in ("name", "matricule", "version", "threadHash"):
-        if snap.get(k):
-            item[k] = snap[k]
-    data["supportMessages"].append(item)
+        if clean.get(k):
+            item[k] = clean[k]
+    messages.append(item)
     alert = _claim_support_alert(data, now) if not item["read"] else None
     return ("stored", alert), True
 
@@ -1899,6 +2364,8 @@ def _bridge_receive_reply(data, root_id, reply):
     """transact mutator on the SOURCE (wajabati) server: append the
     admin reply written in the original app. Returns
     ((status, thread_hash), dirty)."""
+    if _bridge_tombstoned(data, str(root_id)):
+        return ("deleted", None), False
     for msg in data["supportMessages"]:
         if str(msg.get("id")) != str(root_id):
             continue
@@ -1915,6 +2382,21 @@ def _bridge_receive_reply(data, root_id, reply):
         return ("ok", msg.get("threadHash")), True
     return ("not_found", None), False
 
+
+def _bridge_receive_delete(data, root_id, now):
+    """transact mutator: a bridged deletion lands here — remove the
+    source conversation AND/OR its mirror (whichever this server
+    holds) and tombstone the root so a late snapshot/reply retry
+    cannot resurrect it. Returns (deleted_count, dirty)."""
+    root_id = str(root_id)
+    mirror_id = "wj-bridge-" + root_id
+    before = len(data["supportMessages"])
+    data["supportMessages"] = [
+        m for m in data["supportMessages"]
+        if str(m.get("id")) not in (root_id, mirror_id)]
+    deleted = before - len(data["supportMessages"])
+    changed = _bridge_tombstone_add(data, root_id, now)
+    return deleted, bool(deleted or changed)
 
 def _announcement_due_at(item, now):
     """When this announcement next needs the sender, or None.
@@ -1999,19 +2481,35 @@ def _finalize_due(data, item, sent, detail):
             stored.pop("nextAttemptAt", None)
             return None, True
         attempts = _safe_int(stored.get("attempts"), 0, 10 ** 6) + 1
+        stored["attempts"] = attempts
+        stored["lastError"] = str(detail)[:120]
+        stored["lastAttemptAt"] = now_iso()
+        stored.pop("claimedAt", None)
+        stored.pop("claimId", None)
+        # Item 41: permanent rejection (oversized/invalid payload,
+        # sender mismatch) or the attempt cap ends the retry loop
+        # explicitly. The announcement still publishes in-app
+        # (status sent) with pushStatus failed in the admin list —
+        # visible failure, never an hourly retry forever.
+        if str(detail).startswith("fcm_permanent") \
+                or attempts >= max(1, ANNOUNCE_MAX_ATTEMPTS):
+            stored["status"] = "sent"
+            stored["pushStatus"] = "failed"
+            stored.pop("nextAttemptAt", None)
+            return None, True
         backoff = min(SCHEDULED_RETRY_MAX_S,
                       SCHEDULED_RETRY_BASE_S * (2 ** min(attempts, 6)))
+        retry_after = _fcm_retry_after_s(detail)
+        if retry_after:
+            # FCM told us when to come back (quota): honour it,
+            # capped so a bogus header cannot park an item for days.
+            backoff = max(backoff, min(retry_after, 6 * 3600))
         if stored.get("status") == "sending":
             stored["status"] = "scheduled"
         else:
             stored["pushStatus"] = "pending"
-        stored["attempts"] = attempts
-        stored["lastError"] = str(detail)[:120]
-        stored["lastAttemptAt"] = now_iso()
         stored["nextAttemptAt"] = datetime.fromtimestamp(
             time.time() + backoff, timezone.utc).isoformat()
-        stored.pop("claimedAt", None)
-        stored.pop("claimId", None)
         return backoff, True
     return None, False
 
@@ -2097,6 +2595,12 @@ def _run_maintenance(now=None):
         data["bookingHealth"] = [
             h for h in data["bookingHealth"]
             if (_ts_of(h.get("at")) or 0) >= cut][-2000:]
+        tomb_cut = now - BRIDGE_TOMBSTONE_DAYS * 86400
+        data["bridgeTombstones"] = [
+            t for t in data.get("bridgeTombstones", [])
+            if isinstance(t, dict)
+            and float(t.get("at") or 0) >= tomb_cut
+        ][-BRIDGE_TOMBSTONE_MAX:]
         data["lastPruneAt"] = now
         return (removed, before_health - len(data["bookingHealth"])), True
 
@@ -2188,26 +2692,86 @@ def fcm_payload(title, body_text, ann_id=None, topic=None,
     }}
 
 
+def fcm_payload_bytes(title, body_text, ann_id=None, topic=None,
+                      typ="announcement"):
+    """Exact wire size of the FCM message (item 41): UTF-8 JSON,
+    ensure_ascii=False — the old default escaped every Arabic char
+    to 6 bytes in BOTH copies (12 bytes/char), so a legal-maximum
+    announcement measured ~13.7 KB against the 2048 topic limit."""
+    return len(json.dumps(
+        fcm_payload(title, body_text, ann_id, topic, typ),
+        ensure_ascii=False).encode("utf-8"))
+
+
+def _fcm_retry_after_s(detail):
+    match = re.search(r"retry_after=(\d+)", str(detail))
+    return int(match.group(1)) if match else 0
+
+
+# FCM v1 error statuses that will never succeed on retry with the
+# same payload/credentials; everything else (quota, unavailable,
+# internal, network) is transient and bounded by the attempt cap.
+_FCM_PERMANENT_STATUSES = frozenset((
+    "INVALID_ARGUMENT", "UNREGISTERED", "SENDER_ID_MISMATCH"))
+
+
 def send_fcm(title, body_text, ann_id=None, topic=None, typ="announcement"):
-    """Returns (sent: bool, detail: str). Missing service account = graceful."""
+    """Returns (sent: bool, detail: str). Missing service account =
+    graceful. Detail classifies the failure (item 41):
+    "fcm_permanent:<http>:<fcm-status>" never retries,
+    "fcm_transient:..." retries with backoff (plus retry_after=N
+    when FCM sent Retry-After). A 401 invalidates the cached OAuth
+    token and retries once with a fresh one instead of failing
+    every push until the cached token expires (~59 min)."""
+    payload = json.dumps(
+        fcm_payload(title, body_text, ann_id, topic, typ),
+        ensure_ascii=False).encode("utf-8")
+    if len(payload) > FCM_TOPIC_MAX_BYTES:
+        return False, "fcm_permanent:payload_too_large:%d" % len(payload)
     raw = os.environ.get("FIREBASE_SERVICE_ACCOUNT_JSON", "").strip()
     if not raw:
         return False, "firebase_not_configured"
     try:
         sa = json.loads(raw)
-        token = fcm_access_token(sa)
-        payload = json.dumps(
-            fcm_payload(title, body_text, ann_id, topic, typ)).encode()
         url = ("https://fcm.googleapis.com/v1/projects/"
                f"{sa['project_id']}/messages:send")
-        req = urllib.request.Request(url, data=payload, method="POST")
-        req.add_header("Authorization", "Bearer " + token)
-        req.add_header("Content-Type", "application/json")
-        with urllib.request.urlopen(req, timeout=FCM_TIMEOUT_S) as resp:
-            resp.read()
-        return True, "sent"
+        for attempt in (0, 1):
+            token = fcm_access_token(sa)
+            req = urllib.request.Request(url, data=payload,
+                                         method="POST")
+            req.add_header("Authorization", "Bearer " + token)
+            req.add_header("Content-Type", "application/json")
+            try:
+                with urllib.request.urlopen(
+                        req, timeout=FCM_TIMEOUT_S) as resp:
+                    resp.read()
+                return True, "sent"
+            except urllib.error.HTTPError as exc:
+                if exc.code == 401 and attempt == 0:
+                    with _fcm_token_lock:
+                        if _fcm_token.get("value") == token:
+                            _fcm_token.update(value=None, exp=0)
+                    continue
+                fcm_status = ""
+                try:
+                    err = json.loads(exc.read() or b"{}")
+                    fcm_status = str(
+                        (err.get("error") or {}).get("status") or "")
+                except Exception:
+                    pass
+                permanent = (
+                    exc.code in (400, 403, 404, 410)
+                    or fcm_status in _FCM_PERMANENT_STATUSES)
+                detail = "fcm_%s:%d:%s" % (
+                    "permanent" if permanent else "transient",
+                    exc.code, fcm_status)
+                retry_after = exc.headers.get("Retry-After") \
+                    if exc.headers else None
+                if retry_after and str(retry_after).strip().isdigit():
+                    detail += ":retry_after=%d" % int(retry_after)
+                return False, detail
     except Exception as exc:  # never break announce on FCM failure
-        return False, f"fcm_error: {type(exc).__name__}"
+        return False, f"fcm_transient:{type(exc).__name__}"
 
 
 def _reply_push_with_retry(reply_id, thread_hash, attempt=0):
@@ -2325,13 +2889,19 @@ class Handler(BaseHTTPRequestHandler):
     # holding a handler thread forever.
     timeout = HTTP_TIMEOUT_S
     protocol_version = "HTTP/1.1"
+    # Item 33: small JSON replies must not wait on Nagle/delayed-ACK
+    # interaction (~41 ms -> ~0.3 ms measured in the audit).
+    disable_nagle_algorithm = True
 
     def log_message(self, *args):
         pass
 
     def reply(self, code, obj, headers=None):
+        # errors="replace": a legacy stored lone surrogate must not
+        # turn this reply (or the 500 handler retrying it) into a
+        # crash loop (item 42); new input rejects surrogates below.
         body = b"" if code == 204 else json.dumps(
-            obj, ensure_ascii=False).encode()
+            obj, ensure_ascii=False).encode("utf-8", "replace")
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Access-Control-Allow-Origin", "*")
@@ -2347,29 +2917,65 @@ class Handler(BaseHTTPRequestHandler):
                 OSError):
             self.close_connection = True
 
-    def read_json(self):
+    # Item 42: a malformed body is an explicit error, never {}.
+    # The old silent {} let an authenticated POST /admin/banner with
+    # body "{broken" clear the live banner with clear-defaults, and
+    # lone surrogates / NaN were stored or 500ed later. Returns the
+    # dict, or None with self._json_error = (status, error) set; the
+    # caller replies that error and touches no state.
+    _json_error = None
+
+    def read_json(self, limit=65536):
+        self._json_error = None
+        def fail(status, error):
+            self._json_error = (status, error)
+            self.close_connection = True
+            return None
+        if self.headers.get("Transfer-Encoding"):
+            # Chunked bodies are not decoded here; refusing beats
+            # reading zero bytes and acting on {} defaults.
+            return fail(400, "invalid_json")
         try:
-            length = int(self.headers.get("Content-Length", 0))
+            length = int(self.headers.get("Content-Length", ""))
         except (TypeError, ValueError):
-            self.close_connection = True
-            return {}
-        if length < 0 or length > 65536:
-            # Never try to drain an unbounded body; close instead so
-            # leftover bytes cannot be parsed as the next request.
-            self.close_connection = True
-            return {}
+            return fail(400, "invalid_json")
+        if length < 0:
+            return fail(400, "invalid_json")
+        if length > limit:
+            # 413, not a misleading downstream field error. Never
+            # drain an unbounded body; close so leftover bytes
+            # cannot be parsed as the next request.
+            return fail(413, "payload_too_large")
         if length == 0:
-            return {}
+            return fail(400, "invalid_json")
         try:
             raw = self.rfile.read(length)
-            if len(raw) < length:
-                self.close_connection = True
-                return {}
-            parsed = json.loads(raw or b"{}")
-            return parsed if isinstance(parsed, dict) else {}
         except Exception:
-            self.close_connection = True
-            return {}
+            return fail(400, "invalid_json")
+        if len(raw) < length:
+            return fail(400, "invalid_json")
+        def reject_constant(_value):
+            raise ValueError("non-JSON constant")
+        try:
+            parsed = json.loads(raw, parse_constant=reject_constant)
+        except Exception:
+            return fail(400, "invalid_json")
+        if not isinstance(parsed, dict):
+            return fail(400, "invalid_json")
+        # Lone surrogates (\ud800) parse in Python but cannot be
+        # UTF-8 encoded: stored, they poison every later reply.
+        stack = [parsed]
+        while stack:
+            node = stack.pop()
+            if isinstance(node, str):
+                if re.search(r"[\ud800-\udfff]", node):
+                    return fail(400, "invalid_json")
+            elif isinstance(node, dict):
+                stack.extend(node.keys())
+                stack.extend(node.values())
+            elif isinstance(node, list):
+                stack.extend(node)
+        return parsed
 
     def client_ip(self):
         """Real client IP behind Render's edge (verified element 18
@@ -2745,9 +3351,192 @@ class Handler(BaseHTTPRequestHandler):
             })
         return self.reply(404, {"error": "not_found"})
 
+    def _do_bridge_post(self, path):
+        """Server-to-server bridge (items 39/44): shared-secret auth
+        FIRST (throttled failures, correct secret never delayed,
+        non-ASCII header is a generic 401 not a 500), direction
+        gating, then the body under its own bounded limit — a
+        legitimate full-thread snapshot exceeds 64 KB and used to
+        stop mirroring silently."""
+        given = self.headers.get("X-Bridge-Secret", "")
+        if not _bridge_secret_ok(given):
+            _ip_record("bridge_auth_fail", self.client_ip())
+            delay = _bridge_auth_failure_delay()
+            print("bridge auth failure ip=%s count=%d" % (
+                self.client_ip(),
+                _ip_count("bridge_auth_fail", self.client_ip(),
+                          3600)),
+                file=sys.stderr, flush=True)
+            if delay > 0:
+                time.sleep(delay)
+            self.close_connection = True
+            return self.reply(401, {"error": "unauthorized"})
+        if not _bridge_receive_allowed(path):
+            self.close_connection = True
+            return self.reply(403, {"error": "bridge_direction"})
+        body = self.read_json(limit=BRIDGE_BODY_MAX_BYTES)
+        if body is None:
+            status, error = self._json_error
+            return self.reply(status, {"error": error})
+        if path == "/bridge/support":
+            snap = body.get("message")
+            if not isinstance(snap, dict) or not snap.get("id"):
+                return self.reply(400, {"error": "message_required"})
+            claim_at = time.time()
+            status, alert = transact(
+                lambda data: _bridge_receive_support(
+                    data, snap, claim_at))
+            if status == "bad":
+                return self.reply(400, {"error": "bad_message"})
+            if status == "inbox_full":
+                return self.reply(429, {"error": "inbox_full"},
+                                  {"Retry-After": 3600})
+            self.reply(200, {"ok": True, "status": status})
+            if alert:
+                _support_alert_push_async(alert, claim_at)
+            return
+        if path == "/bridge/support-reply":
+            reply = body.get("reply")
+            root_id = body.get("rootId")
+            if not isinstance(reply, dict) or not reply.get("text") \
+                    or not isinstance(root_id, str) \
+                    or not INSTALL_ID_RE.match(root_id):
+                return self.reply(400, {"error": "reply_required"})
+            # Same limits as a direct admin reply (item 44: a
+            # 5000-char bridged reply used to be stored verbatim).
+            text = _clean_support_text(reply.get("text"))
+            if not text:
+                return self.reply(400, {"error": "reply_required"})
+            if len(text) > SUPPORT_REPLY_MAX:
+                return self.reply(400, {"error": "text_too_long"})
+            reply_id = reply.get("id")
+            at_iso, _ts = _clamp_bridge_ts(reply.get("at"),
+                                          time.time())
+            clean_reply = {
+                "id": reply_id if isinstance(reply_id, str)
+                and INSTALL_ID_RE.match(reply_id)
+                else uuid.uuid4().hex,
+                "from": "admin", "text": text,
+                "at": at_iso or now_iso()}
+            status, thread_hash = transact(
+                lambda data: _bridge_receive_reply(
+                    data, root_id, clean_reply))
+            self.reply(200, {"ok": True, "status": status})
+            if status == "ok" and thread_hash:
+                _reply_push_async(clean_reply["id"], thread_hash)
+            return
+        if path == "/bridge/support-read":
+            root_id = body.get("rootId")
+            if not isinstance(root_id, str) \
+                    or not INSTALL_ID_RE.match(root_id):
+                return self.reply(400, {"error": "root_required"})
+            want = body.get("read", True) is not False
+            def _mut(data):
+                if _bridge_tombstoned(data, root_id):
+                    return False, False
+                for m in data["supportMessages"]:
+                    if str(m.get("id")) in (
+                            root_id, "wj-bridge-" + root_id):
+                        changed = bool(m.get("read")) != want
+                        m["read"] = want
+                        return True, changed
+                return False, False
+            found = transact(_mut)
+            return self.reply(200, {"ok": True, "found": found})
+        if path == "/bridge/support-delete":
+            root_id = body.get("rootId")
+            if not isinstance(root_id, str) \
+                    or not INSTALL_ID_RE.match(root_id):
+                return self.reply(400, {"error": "root_required"})
+            deleted = transact(
+                lambda data: _bridge_receive_delete(
+                    data, root_id, time.time()),
+                allow_shrink=True)
+            return self.reply(200, {"ok": True, "deleted": deleted})
+        if path == "/bridge/announcement":
+            ann = body.get("announcement")
+            if not isinstance(ann, dict):
+                return self.reply(400,
+                                  {"error": "announcement_required"})
+            ann_id = ann.get("id")
+            title = ann.get("title")
+            text = ann.get("body", "")
+            if not isinstance(ann_id, (str, int)) \
+                    or isinstance(ann_id, bool) \
+                    or not _BRIDGE_ID_RE.match(str(ann_id)) \
+                    or not isinstance(title, str) \
+                    or not title.strip() or len(title.strip()) > 120 \
+                    or not isinstance(text, str) \
+                    or not text.strip() or len(text.strip()) > 1000:
+                return self.reply(400, {"error": "bad_announcement"})
+            status_in = ann.get("status") \
+                if ann.get("status") in ("scheduled", "sent") \
+                else "sent"
+            at_iso, _ts = _clamp_bridge_ts(ann.get("at"),
+                                          time.time())
+            item = {"id": "bridge-" + str(ann_id),
+                    "bridgeId": str(ann_id),
+                    "bridgedFrom": "university-meals",
+                    "title": title.strip(), "body": text.strip(),
+                    "at": at_iso or now_iso(),
+                    "status": status_in,
+                    "pushStatus": "pending",
+                    "nextAttemptAt": now_iso()}
+            if status_in == "scheduled":
+                when = parse_send_at(ann.get("sendAt"))
+                if when is None:
+                    return self.reply(
+                        400, {"error": "bad_announcement"})
+                item["sendAt"] = when.isoformat()
+                item.pop("nextAttemptAt", None)
+            # Item 41: an over-budget bridged announcement keeps
+            # its in-app place but its push is marked failed up
+            # front (scheduled items finalize at due time without
+            # a network call) instead of retrying forever.
+            if fcm_payload_bytes(item["title"], item["body"],
+                                 item["id"]) > FCM_TOPIC_MAX_BYTES:
+                item["pushStatus"] = "failed"
+                item["lastError"] = "fcm_permanent:payload_too_large"
+                item.pop("nextAttemptAt", None)
+            def _mut_ann(data):
+                if _bridge_tombstoned(data, "ann:" + str(ann_id)):
+                    return "deleted", False
+                for existing in data["announcements"]:
+                    if existing.get("bridgeId") == item["bridgeId"]:
+                        return "duplicate", False
+                data["announcements"].append(item)
+                data["announcements"] = data["announcements"][-50:]
+                return "stored", True
+            status = transact(_mut_ann)
+            _wake_scheduler()
+            return self.reply(200, {"ok": True, "status": status})
+        if path == "/bridge/announcement-delete":
+            ann_id = body.get("bridgeId")
+            if not isinstance(ann_id, (str, int)) \
+                    or isinstance(ann_id, bool) \
+                    or not _BRIDGE_ID_RE.match(str(ann_id)):
+                return self.reply(400, {"error": "id_required"})
+            def _mut_del(data):
+                before = len(data["announcements"])
+                data["announcements"] = [
+                    a for a in data["announcements"]
+                    if str(a.get("bridgeId")) != str(ann_id)]
+                deleted = len(data["announcements"]) < before
+                changed = _bridge_tombstone_add(
+                    data, "ann:" + str(ann_id)) or deleted
+                return deleted, changed
+            deleted = transact(_mut_del, allow_shrink=True)
+            return self.reply(200, {"ok": True, "deleted": deleted})
+        return self.reply(404, {"error": "not_found"})
+
     def _do_post(self):
         path = urllib.parse.urlparse(self.path).path
+        if path.startswith("/bridge/"):
+            return self._do_bridge_post(path)
         body = self.read_json()
+        if body is None:
+            status, error = self._json_error
+            return self.reply(status, {"error": error})
         if path in ("/register", "/ping"):
             install_id = str(body.get("installId", ""))
             if not INSTALL_ID_RE.match(install_id):
@@ -2914,14 +3703,22 @@ class Handler(BaseHTTPRequestHandler):
 
             def mutate(data):
                 before = len(data["announcements"])
+                gone = [a for a in data["announcements"]
+                        if str(a.get("id")) == target]
                 data["announcements"] = [
                     a for a in data["announcements"]
                     if str(a.get("id")) != target]
                 deleted = len(data["announcements"]) < before
-                return deleted, deleted
+                changed = deleted
+                if deleted and gone and not gone[0].get("bridgedFrom"):
+                    changed = _bridge_tombstone_add(
+                        data, "ann:" + target) or changed
+                return deleted, changed
 
-            return self.reply(200, {"ok": True,
-                                    "deleted": transact(mutate)})
+            deleted = transact(mutate)
+            if deleted:
+                _bridge_forward_announcement_delete(target)
+            return self.reply(200, {"ok": True, "deleted": deleted})
         if path == "/booking-report":
             outcome = str(body.get("outcome", ""))
             if outcome not in ("ok", "partial", "fail"):
@@ -2952,90 +3749,28 @@ class Handler(BaseHTTPRequestHandler):
                                      and 1 <= int(wilaya) <= 58) else "",
                 "version": str(body.get("version", ""))[:20]}
 
-            def alert_owed(data):
-                """Distinct-failure alert claim (element 20): stamp
-                the cooldown under the lock, but recognise our own
-                stamp on an ambiguous-commit re-run so the push is
-                still owed exactly once; a failed push releases the
-                claim (see _push_alert) instead of eating it."""
-                distinct = {h["install"] for h in data["bookingHealth"]
-                            if isinstance(h, dict) and h.get("install")
-                            and h.get("outcome") == "fail"
-                            and h.get("error") != "auth"
-                            and (_ts_of(h.get("at")) or 0) >= now - 3600}
-                if len(distinct) < ALERT_DISTINCT_FAILS:
-                    return None, False
-                last = float(data.get("lastAdminAlertAt", 0) or 0)
-                if last == now:
-                    return len(distinct), False
-                if now - last >= ALERT_COOLDOWN_S:
-                    data["lastAdminAlertAt"] = now
-                    return len(distinct), True
-                return None, False
-
-            def mutate(data):
-                # Pure mutator (element 20): the anon IP counter is
-                # recorded by the caller after commit.
-                # Cleanup first and persist it even if this report
-                # is then shed: expired health rows must not wait
-                # for the next accepted report to disappear.
-                cut = now - 30 * 86400
-                before = len(data["bookingHealth"])
-                data["bookingHealth"] = [
-                    h for h in data["bookingHealth"]
-                    if isinstance(h, dict)
-                    and (_ts_of(h.get("at")) or 0) >= cut][-2000:]
-                cleanup = len(data["bookingHealth"]) != before
-                inst = (data["installs"].get(install_id)
-                        if INSTALL_ID_RE.match(install_id) else None)
-                if not isinstance(inst, dict):
-                    inst = None
-                seen = (_ts_of(inst.get("lastSeen")
-                               or inst.get("firstSeen"))
-                        if inst else None)
-                identified = bool(inst and seen
-                                  and now - seen <= ACTIVE_DAYS * 86400)
-                ihash = _install_hash(install_id) if identified else None
-                if identified:
-                    mine = [h for h in data["bookingHealth"]
-                            if h.get("install") == ihash
-                            and (_ts_of(h.get("at")) or 0) >= now - 3600]
-                    exact = any(h.get("at") == row_at for h in mine)
-                    if exact or len(mine) >= REPORTS_PER_INSTALL_HOUR or any(
-                            h.get("outcome") == outcome
-                            and now - (_ts_of(h.get("at")) or 0)
-                            < REPORT_DEDUPE_S for h in mine):
-                        alert = None
-                        dirty = cleanup
-                        if outcome == "fail" and error != "auth":
-                            alert, claimed = alert_owed(data)
-                            dirty = dirty or claimed
-                        return (exact, alert, False), dirty
-                else:
-                    # Exact-row duplicate = our ambiguous-commit
-                    # re-run (row_at is fixed per request); a real
-                    # second report has a different timestamp.
-                    if any(h.get("anon") and h.get("at") == row_at
-                           and h.get("outcome") == outcome
-                           and h.get("error") == error
-                           for h in data["bookingHealth"]):
-                        return (True, None, False), cleanup
-                    if (_ip_count("anon_report", ip, 3600, now)
-                            >= ANON_REPORTS_PER_IP_HOUR):
-                        return (False, None, False), cleanup
-                stored_row = dict(row)
-                if ihash:
-                    stored_row["install"] = ihash
-                else:
-                    stored_row["anon"] = True
-                data["bookingHealth"].append(stored_row)
-                data["bookingHealth"] = data["bookingHealth"][-2000:]
-                alert = None
-                if identified and outcome == "fail" and error != "auth":
-                    alert, _claimed = alert_owed(data)
-                return (True, alert, not identified), True
-
-            stored, alert, anon_stored = transact(mutate)
+            result = None
+            if _storage_mode() == "db":
+                result = _booking_report_db(row, install_id, ip, now)
+            if result is None:
+                def mutate(data):
+                    inst = (data["installs"].get(install_id)
+                            if INSTALL_ID_RE.match(install_id)
+                            else None)
+                    if not isinstance(data.get("bookingHealth"),
+                                      list):
+                        data["bookingHealth"] = []
+                    res, health, last_alert, dirty = \
+                        _booking_report_apply(
+                            data["bookingHealth"], inst,
+                            data.get("lastAdminAlertAt", 0),
+                            row, install_id, ip, now)
+                    data["bookingHealth"] = health
+                    if last_alert != data.get("lastAdminAlertAt", 0):
+                        data["lastAdminAlertAt"] = last_alert
+                    return res, dirty
+                result = transact(mutate)
+            stored, alert, anon_stored = result
             if anon_stored and stored:
                 _ip_record("anon_report", ip, now)
             # Reply first, push async (element 20): FCM latency
@@ -3051,9 +3786,18 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/admin/banner":
             if not self.admin_guard():
                 return
-            text = str(body.get("text", "")).strip()[:300]
-            on = bool(body.get("on")) and bool(text)
-            raw_w = str(body.get("wilaya", ""))
+            # Item 42: explicit typed keys. Missing/mistyped fields
+            # used to fall through to the clear defaults, so a
+            # truncated or {} body silently wiped the live banner.
+            # The admin client always sends {on, text, wilaya}.
+            if not isinstance(body.get("on"), bool) \
+                    or not isinstance(body.get("text"), str) \
+                    or not isinstance(body.get("wilaya"), (str, int)) \
+                    or isinstance(body.get("wilaya"), bool):
+                return self.reply(400, {"error": "bad_banner"})
+            text = body["text"].strip()[:300]
+            on = body["on"] and bool(text)
+            raw_w = str(body["wilaya"])
             raw_w = raw_w.translate(str.maketrans("٠١٢٣٤٥٦٧٨٩", "0123456789"))
             digits = "".join(c for c in raw_w if c.isdigit())[:2]
             # Element 22: an invalid wilaya (0, 59-99) used to be
@@ -3107,6 +3851,15 @@ class Handler(BaseHTTPRequestHandler):
             text = str(body.get("body", "")).strip()[:1000]
             if not title or not text:
                 return self.reply(400, {"error": "title_and_body_required"})
+            # Item 41/51: byte budget at creation, explicit refusal.
+            # The provisional id has the same digit count as the
+            # stored one, so this is the exact wire size.
+            wire = fcm_payload_bytes(
+                title, text, int(time.time() * 1000))
+            if wire > FCM_TOPIC_MAX_BYTES:
+                return self.reply(400, {
+                    "error": "announcement_too_large",
+                    "bytes": wire, "limit": FCM_TOPIC_MAX_BYTES})
             # A present-but-unparseable sendAt used to fall through to
             # an immediate send; reject it instead. A valid past time
             # stays an immediate send (admin clock skew / "send now"),
@@ -3118,6 +3871,16 @@ class Handler(BaseHTTPRequestHandler):
             if when and when.timestamp() > time.time() + MAX_SEND_AT_AHEAD_S:
                 return self.reply(400, {"error": "bad_send_at"})
             scheduled = bool(when and when > datetime.now(timezone.utc))
+            # Item 33/51: optional clientId draft key. A retry with
+            # the same key+content returns the stored announcement
+            # (duplicate, no second push/bridge forward); the same
+            # key with different content is a loud 409. No key =
+            # old clients, accepted exactly as before.
+            client_id = body.get("clientId")
+            if client_id is not None and (
+                    not isinstance(client_id, str)
+                    or not INSTALL_ID_RE.match(client_id)):
+                return self.reply(400, {"error": "bad_client_id"})
             # Immediate items are published at once (visible in the
             # app list) with pushStatus pending (element 20): the
             # scheduler pushes and retries with backoff until FCM
@@ -3131,28 +3894,56 @@ class Handler(BaseHTTPRequestHandler):
                 item["sendAt"] = when.isoformat()
             else:
                 item["nextAttemptAt"] = now_iso()
+            if client_id:
+                item["clientId"] = client_id
             def mutate(data):
-                # Dedupe by id: if a first attempt committed but the
-                # connection died before we learned of it, _db_retry
-                # re-runs this mutator on state that already holds the
-                # item — appending again would duplicate it. A distinct
-                # announce landing in the same millisecond with other
-                # text gets its id bumped instead of being swallowed.
+                # Dedupe by clientId first (item 33), then by id:
+                # if a first attempt committed but the connection
+                # died before we learned of it, _db_retry re-runs
+                # this mutator on state that already holds the
+                # item — appending again would duplicate it. A
+                # distinct announce landing in the same millisecond
+                # with other text gets its id bumped instead of
+                # being swallowed.
+                if client_id:
+                    for existing in data["announcements"]:
+                        if existing.get("clientId") != client_id:
+                            continue
+                        existing_when = parse_send_at(
+                            existing.get("sendAt"))
+                        same_send = (
+                            (existing_when is None and not scheduled)
+                            or (existing_when is not None
+                                and when is not None
+                                and abs(existing_when.timestamp()
+                                        - when.timestamp()) < 1))
+                        same = (
+                            existing.get("title") == item["title"]
+                            and existing.get("body") == item["body"]
+                            and same_send)
+                        if same:
+                            return (dict(existing), True, False), False
+                        return (None, False, True), False
                 for existing in data["announcements"]:
                     if str(existing.get("id")) == str(item["id"]):
                         if (existing.get("title") == item["title"]
                                 and existing.get("body") == item["body"]):
-                            return dict(existing), False
+                            return (dict(existing), True, False), False
                         item["id"] += 1
                 data["announcements"].append(item)
                 data["announcements"] = data["announcements"][-50:]
-                return dict(item), True
+                return (dict(item), False, False), True
 
-            stored_item = transact(mutate)
+            stored_item, duplicate, conflict = transact(mutate)
+            if conflict:
+                return self.reply(409, {
+                    "error": "client_id_conflict"})
             _wake_scheduler()
-            _bridge_forward_announcement(stored_item)
+            if not duplicate:
+                _bridge_forward_announcement(stored_item)
             if scheduled:
                 return self.reply(200, {"ok": True, "scheduled": True,
+                                        "duplicate": duplicate,
                                         "fcmSent": False,
                                         "detail": "scheduled",
                                         "announcement": stored_item})
@@ -3160,6 +3951,7 @@ class Handler(BaseHTTPRequestHandler):
             # (element 20); pushStatus in the admin list shows the
             # outcome, and failures retry automatically.
             return self.reply(200, {"ok": True, "scheduled": False,
+                                    "duplicate": duplicate,
                                     "fcmSent": False, "detail": "queued",
                                     "announcement": stored_item})
         if path == "/support":
@@ -3255,9 +4047,30 @@ class Handler(BaseHTTPRequestHandler):
             if hashes:
                 for msg in load_support_threads(hashes):
                     conversations.append(_support_student_view(msg))
-                conversations.sort(
-                    key=lambda c: str(c.get("at") or ""), reverse=True)
-            return self.reply(200, {"conversations": conversations})
+            # Item 33: byte budget + hasMore/cursor, newest kept.
+            # offset and cursor (last returned conversation id) are
+            # both accepted; old clients send neither and ignore
+            # the extra fields.
+            offset = _safe_int(body.get("offset"), 0, 10 ** 6)
+            cursor = body.get("cursor")
+            if isinstance(cursor, str) and cursor:
+                ordered_ids = [str(c.get("id")) for c in sorted(
+                    conversations,
+                    key=lambda c: str(c.get("lastAt")
+                                      or c.get("at") or ""),
+                    reverse=True)]
+                if cursor in ordered_ids:
+                    offset = ordered_ids.index(cursor) + 1
+            page, has_more, next_offset = _support_replies_page(
+                conversations, SUPPORT_REPLIES_BYTES, offset)
+            return self.reply(200, {
+                "conversations": page,
+                "hasMore": has_more,
+                "nextOffset": next_offset if has_more else None,
+                "nextCursor": (str(page[-1].get("id"))
+                               if has_more and page else None),
+                "returned": len(page),
+                "total": len(conversations)})
         if path == "/admin/support/reply":
             # Element 13: the developer answers one conversation. The
             # student is reached through their secret's hash — the
@@ -3333,6 +4146,8 @@ class Handler(BaseHTTPRequestHandler):
             if found and target.startswith("wj-bridge-"):
                 _bridge_forward_read(target[len("wj-bridge-"):],
                                      want_read)
+            elif found and BRIDGE_FORWARD_SUPPORT:
+                _bridge_forward_read(target, want_read)
             return self.reply(200, {"ok": True, "found": found,
                                     "app": app, "unread": unread})
         if path == "/admin/support/delete":
@@ -3344,16 +4159,33 @@ class Handler(BaseHTTPRequestHandler):
             target = str(body.get("id", ""))
 
             def mutate(data):
-                before = len(data["supportMessages"])
-                data["supportMessages"] = [
-                    m for m in data["supportMessages"]
-                    if not (str(m.get("id")) == target and (
-                        not app_explicit
-                        or _record_app(m) == app))]
-                deleted = len(data["supportMessages"]) < before
-                return (deleted, _support_unread(data, app)), deleted
+                root = None
+                kept = []
+                for m in data["supportMessages"]:
+                    if str(m.get("id")) == target and (
+                            not app_explicit
+                            or _record_app(m) == app):
+                        # Bridged conversation (39/44): tombstone
+                        # locally, propagate to the peer below, so
+                        # the mirror/source cannot resurrect it.
+                        if m.get("bridgeRootId"):
+                            root = str(m["bridgeRootId"])
+                        elif BRIDGE_FORWARD_SUPPORT:
+                            root = str(m.get("id"))
+                        continue
+                    kept.append(m)
+                deleted = len(kept) < len(data["supportMessages"])
+                data["supportMessages"] = kept
+                changed = deleted
+                if deleted and root:
+                    changed = _bridge_tombstone_add(
+                        data, root) or changed
+                return (deleted, _support_unread(data, app),
+                        root if deleted else None), changed
 
-            deleted, unread = transact(mutate)
+            deleted, unread, root = transact(mutate)
+            if root:
+                _bridge_forward_delete(root)
             return self.reply(200, {"ok": True, "deleted": deleted,
                                     "app": app, "unread": unread})
         if path == "/admin/support/bulk":
@@ -3383,90 +4215,18 @@ class Handler(BaseHTTPRequestHandler):
                 ids = None
             else:
                 return self.reply(400, {"error": "selector_required"})
-            affected, unread = transact(
+            affected, unread, roots = transact(
                 lambda data: _support_bulk(
                     data, action, ids, scope, app, app_explicit),
                 allow_shrink=True)
+            # Propagate bridged delete/read after commit (39/44).
+            for root in roots[:SUPPORT_MAX_STORED]:
+                if action == "delete":
+                    _bridge_forward_delete(root)
+                else:
+                    _bridge_forward_read(root, action == "read")
             return self.reply(200, {"ok": True, "affected": affected,
                                     "app": app, "unread": unread})
-        if path.startswith("/bridge/"):
-            # Server-to-server bridge; shared-secret header only,
-            # generic 401 otherwise (no oracle).
-            import hmac as _hmac
-            given = self.headers.get("X-Bridge-Secret", "")
-            if not BRIDGE_SECRET or not _hmac.compare_digest(
-                    given, BRIDGE_SECRET):
-                return self.reply(401, {"error": "unauthorized"})
-            if path == "/bridge/support":
-                snap = body.get("message")
-                if not isinstance(snap, dict) or not snap.get("id"):
-                    return self.reply(400, {"error": "message_required"})
-                claim_at = time.time()
-                status, alert = transact(
-                    lambda data: _bridge_receive_support(
-                        data, snap, claim_at))
-                self.reply(200, {"ok": True, "status": status})
-                if alert:
-                    _support_alert_push_async(alert, claim_at)
-                return
-            if path == "/bridge/support-reply":
-                reply = body.get("reply")
-                if not isinstance(reply, dict) or not reply.get("text"):
-                    return self.reply(400, {"error": "reply_required"})
-                clean_reply = {
-                    "id": str(reply.get("id") or uuid.uuid4().hex),
-                    "from": "admin",
-                    "text": _clean_support_text(reply.get("text")),
-                    "at": str(reply.get("at") or now_iso())}
-                status, thread_hash = transact(
-                    lambda data: _bridge_receive_reply(
-                        data, str(body.get("rootId", "")), clean_reply))
-                self.reply(200, {"ok": True, "status": status})
-                if status == "ok" and thread_hash:
-                    _reply_push_async(clean_reply["id"], thread_hash)
-                return
-            if path == "/bridge/support-read":
-                root_id = str(body.get("rootId", ""))
-                want = body.get("read", True) is not False
-                def _mut(data):
-                    for m in data["supportMessages"]:
-                        if str(m.get("id")) == root_id:
-                            changed = bool(m.get("read")) != want
-                            m["read"] = want
-                            return True, changed
-                    return False, False
-                found = transact(_mut)
-                return self.reply(200, {"ok": True, "found": found})
-            if path == "/bridge/announcement":
-                ann = body.get("announcement")
-                if not isinstance(ann, dict) or not ann.get("title"):
-                    return self.reply(400,
-                                      {"error": "announcement_required"})
-                item = {"id": "bridge-" + str(ann.get("id")),
-                        "bridgeId": str(ann.get("id")),
-                        "bridgedFrom": "university-meals",
-                        "title": str(ann.get("title"))[:120],
-                        "body": str(ann.get("body", ""))[:1000],
-                        "at": str(ann.get("at") or now_iso()),
-                        "status": ann.get("status")
-                        if ann.get("status") in ("scheduled", "sent")
-                        else "sent",
-                        "pushStatus": "pending",
-                        "nextAttemptAt": now_iso()}
-                if item["status"] == "scheduled" and ann.get("sendAt"):
-                    item["sendAt"] = str(ann["sendAt"])
-                    item.pop("nextAttemptAt", None)
-                def _mut_ann(data):
-                    for existing in data["announcements"]:
-                        if existing.get("bridgeId") == item["bridgeId"]:
-                            return "duplicate", False
-                    data["announcements"].append(item)
-                    data["announcements"] = data["announcements"][-50:]
-                    return "stored", True
-                status = transact(_mut_ann)
-                _wake_scheduler()
-                return self.reply(200, {"ok": True, "status": status})
-            return self.reply(404, {"error": "not_found"})
         return self.reply(404, {"error": "not_found"})
 
 
@@ -3486,8 +4246,24 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
 
     def process_request(self, request, client_address):
         if not self._slots.acquire(blocking=False):
+            # Item 33: slot exhaustion is an explicit 503 +
+            # Retry-After, not a silent close the client cannot
+            # distinguish from a network failure.
+            body = b'{"error": "server_busy"}'
+            response = (
+                b"HTTP/1.1 503 Service Unavailable\r\n"
+                b"Content-Type: application/json\r\n"
+                b"Retry-After: 1\r\n"
+                b"Content-Length: " + str(len(body)).encode()
+                + b"\r\nConnection: close\r\n\r\n" + body)
             try:
-                request.shutdown(socket.SHUT_RDWR)
+                request.sendall(response)
+                request.shutdown(socket.SHUT_WR)
+                request.settimeout(0.2)
+                try:
+                    request.recv(4096)  # drain; avoid RST eating 503
+                except OSError:
+                    pass
             except OSError:
                 pass
             request.close()
