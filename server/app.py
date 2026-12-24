@@ -86,7 +86,9 @@ import hashlib
 import hmac
 import ipaddress
 import json
+import math
 import os
+import random
 import re
 import socket
 import sys
@@ -104,12 +106,98 @@ try:
 except ImportError:  # non-POSIX local dev; Render/Linux has it
     fcntl = None
 
+
+# ---- bounded env parsing (item 68) ----
+# Every tunable is range-checked at import: a negative/zero/NaN/inf or
+# out-of-range value falls back to the safe default and records the
+# variable NAME (never its value) for the startup config report, so a
+# typo in Render env can no longer silently arm a DB busy-loop
+# (SCHEDULER_MAX_SLEEP_S<0) or wipe every install
+# (INSTALL_EXPIRY_DAYS<0 through the allow_shrink maintenance prune).
+_ENV_ISSUES = []
+
+
+def _env_issue(name):
+    if name not in _ENV_ISSUES:
+        _ENV_ISSUES.append(name)
+
+
+def _env_bool(name, default=False):
+    """One boolean parser for every flag (item 68): 1/true/yes/on in
+    any case is True, 0/false/no/off/empty is False, anything else
+    is a recorded config issue and the default — the old per-flag
+    case-sensitive checks silently turned "True" bridge flags off."""
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    value = raw.strip().lower()
+    if value in ("1", "true", "yes", "on"):
+        return True
+    if value in ("0", "false", "no", "off", ""):
+        return False
+    _env_issue(name)
+    return default
+
+
+def _env_int(name, default, lo=None, hi=None):
+    raw = os.environ.get(name, "")
+    if raw is None or str(raw).strip() == "":
+        return default
+    try:
+        value = int(str(raw).strip(), 10)
+    except (TypeError, ValueError):
+        _env_issue(name)
+        return default
+    if (lo is not None and value < lo) or (hi is not None and value > hi):
+        _env_issue(name)
+        return default
+    return value
+
+
+def _env_float(name, default, lo=None, hi=None):
+    raw = os.environ.get(name, "")
+    if raw is None or str(raw).strip() == "":
+        return default
+    try:
+        value = float(str(raw).strip())
+    except (TypeError, ValueError):
+        _env_issue(name)
+        return default
+    if not math.isfinite(value) or (lo is not None and value < lo) \
+            or (hi is not None and value > hi):
+        _env_issue(name)
+        return default
+    return value
+
+
 DATA_FILE = os.environ.get("DATA_FILE", "data.json")
-ALLOW_FILE_STORAGE = os.environ.get(
-    "ALLOW_FILE_STORAGE", "").strip().lower() in ("1", "true", "yes")
+ALLOW_FILE_STORAGE = _env_bool("ALLOW_FILE_STORAGE")
 ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "")
-FCM_TOPIC = "announcements"
-ADMIN_TOPIC = "admin-alerts"
+# Preferred storage (item 68+): PBKDF2 hash of the admin
+# password, so the plaintext need not live in env at all.
+# When both are set either is accepted (migration without
+# lockout); remove ADMIN_PASSWORD once the hash is proven.
+ADMIN_PASSWORD_HASH = os.environ.get(
+    "ADMIN_PASSWORD_HASH", "").strip()
+# FCM topics are per-server (item 62): env-configurable with the
+# historical defaults, so this deployment can never push onto the
+# sister app's topic by accident. A blank/invalid value falls back
+# to the default and is recorded for the startup report.
+_FCM_TOPIC_RE = re.compile(r"^[A-Za-z0-9\-_.~%]{1,900}$")
+
+
+def _env_topic(name, default):
+    value = os.environ.get(name, "").strip()
+    if not value:
+        return default
+    if _FCM_TOPIC_RE.match(value):
+        return value
+    _env_issue(name)
+    return default
+
+
+FCM_TOPIC = _env_topic("FCM_ANNOUNCEMENTS_TOPIC", "announcements")
+ADMIN_TOPIC = _env_topic("FCM_ADMIN_ALERTS_TOPIC", "admin-alerts")
 
 # ---- bridge to the sister app server (owner-ordered 2026-12-18) ----
 # The two servers/DBs stay separate; the bridge carries ONLY:
@@ -122,22 +210,15 @@ ADMIN_TOPIC = "admin-alerts"
 # announcements and merges the mirrored inbox into its default view.
 BRIDGE_SECRET = os.environ.get("BRIDGE_SECRET", "")
 BRIDGE_PEER_URL = os.environ.get("BRIDGE_PEER_URL", "").rstrip("/")
-BRIDGE_FORWARD_SUPPORT = os.environ.get(
-    "BRIDGE_FORWARD_SUPPORT", "").strip() in ("1", "true", "yes")
-BRIDGE_FORWARD_ANNOUNCEMENTS = os.environ.get(
-    "BRIDGE_FORWARD_ANNOUNCEMENTS", "").strip() in ("1", "true", "yes")
-BRIDGE_MERGE_INBOX = os.environ.get(
-    "BRIDGE_MERGE_INBOX", "").strip() in ("1", "true", "yes")
+BRIDGE_FORWARD_SUPPORT = _env_bool("BRIDGE_FORWARD_SUPPORT")
+BRIDGE_FORWARD_ANNOUNCEMENTS = _env_bool("BRIDGE_FORWARD_ANNOUNCEMENTS")
+BRIDGE_MERGE_INBOX = _env_bool("BRIDGE_MERGE_INBOX")
 # Item 39: failed bridge auth is slowed like admin auth (correct
 # secret checked first, never throttled); a legitimate full-thread
 # snapshot (50 replies x 1000 Arabic chars) exceeds the generic
 # 64 KB body cap, so authenticated bridge support gets its own
 # bounded limit instead of silently stopping the mirror (item 44).
-try:
-    BRIDGE_FAIL_DELAY_S = float(os.environ.get(
-        "BRIDGE_FAIL_DELAY_S", "1.0") or 0)
-except ValueError:
-    BRIDGE_FAIL_DELAY_S = 1.0
+BRIDGE_FAIL_DELAY_S = _env_float("BRIDGE_FAIL_DELAY_S", 1.0, 0, 30)
 BRIDGE_BODY_MAX_BYTES = 256 * 1024
 BRIDGE_TOMBSTONE_MAX = 1000
 BRIDGE_TOMBSTONE_DAYS = 30
@@ -189,18 +270,20 @@ def _requested_app(values):
     return app, True, True
 
 
-def _env_int(name, default):
-    try:
-        return int(os.environ.get(name, "") or default)
-    except ValueError:
-        return default
 
-
-def _env_float(name, default):
-    try:
-        return float(os.environ.get(name, "") or default)
-    except ValueError:
+def _safe_float(value, default=0.0):
+    """Finite float from stored/hostile data, else default (items
+    62/67): a poisoned stamp ("x", NaN, inf, bool) must never raise
+    inside maintenance/auth paths and wedge them forever."""
+    if isinstance(value, bool):
         return default
+    try:
+        if isinstance(value, str) and len(value.strip()) > 32:
+            return default
+        result = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return result if math.isfinite(result) else default
 
 
 # ---- abuse guard tunables (element 7, 2.7.0; reworked element 18) ----
@@ -219,24 +302,30 @@ def _env_float(name, default):
 # 200 {"ok": true, "stored": false}: the app is fire-and-forget here
 # (2.6.x checks only the 2xx status) and booking never depends on this
 # server, so shedding must not trigger client retries.
-MAX_INSTALLS = _env_int("MAX_INSTALLS", 20000)
-EXPIRY_DAYS = _env_int("INSTALL_EXPIRY_DAYS", 90)
+MAX_INSTALLS = _env_int("MAX_INSTALLS", 20000, 10, 1000000)
+EXPIRY_DAYS = _env_int("INSTALL_EXPIRY_DAYS", 90, 1, 3650)
 GLOBAL_NEW_ALERT_PER_HOUR = _env_int(
-    "GLOBAL_NEW_ALERT_PER_HOUR", _env_int("GLOBAL_NEW_PER_HOUR", 300))
+    "GLOBAL_NEW_ALERT_PER_HOUR",
+    _env_int("GLOBAL_NEW_PER_HOUR", 300, 1, 1000000), 1, 1000000)
 GLOBAL_NEW_PER_HOUR = GLOBAL_NEW_ALERT_PER_HOUR  # legacy name; alert only
-NEW_INSTALL_ALERT_COOLDOWN_S = _env_int("NEW_INSTALL_ALERT_COOLDOWN_S", 3600)
-IP_NEW_PER_HOUR = _env_int("IP_NEW_PER_HOUR", 1000)
-IP_NEW_PER_DAY = _env_int("IP_NEW_PER_DAY", 5000)
-KNOWN_PING_BURST = _env_int("KNOWN_PING_BURST", 20)
-KNOWN_PING_REFILL_S = _env_int("KNOWN_PING_REFILL_S", 30)
-REPORTS_PER_INSTALL_HOUR = _env_int("REPORTS_PER_INSTALL_HOUR", 6)
-REPORT_DEDUPE_S = _env_int("REPORT_DEDUPE_S", 600)
-ALERT_DISTINCT_FAILS = _env_int("ALERT_DISTINCT_FAILS", 3)
+NEW_INSTALL_ALERT_COOLDOWN_S = _env_int(
+    "NEW_INSTALL_ALERT_COOLDOWN_S", 3600, 0, 2592000)
+IP_NEW_PER_HOUR = _env_int("IP_NEW_PER_HOUR", 1000, 1, 1000000)
+IP_NEW_PER_DAY = _env_int("IP_NEW_PER_DAY", 5000, 1, 1000000)
+KNOWN_PING_BURST = _env_int("KNOWN_PING_BURST", 20, 1, 10000)
+KNOWN_PING_REFILL_S = _env_int("KNOWN_PING_REFILL_S", 30, 1, 86400)
+REPORTS_PER_INSTALL_HOUR = _env_int(
+    "REPORTS_PER_INSTALL_HOUR", 6, 0, 10000)
+REPORT_DEDUPE_S = _env_int("REPORT_DEDUPE_S", 600, 0, 86400)
+ALERT_DISTINCT_FAILS = _env_int("ALERT_DISTINCT_FAILS", 3, 1, 10000)
 ALERT_COOLDOWN_S = 3600
 ACTIVE_DAYS = 30           # identified reporter must have pinged within this
-ANON_REPORTS_PER_IP_HOUR = _env_int("ANON_REPORTS_PER_IP_HOUR", 3000)
-PUBLIC_POST_PER_IP_MIN = _env_int("PUBLIC_POST_PER_IP_MIN", 3000)
-PUBLIC_GET_PER_IP_MIN = _env_int("PUBLIC_GET_PER_IP_MIN", 6000)
+ANON_REPORTS_PER_IP_HOUR = _env_int(
+    "ANON_REPORTS_PER_IP_HOUR", 3000, 0, 1000000)
+PUBLIC_POST_PER_IP_MIN = _env_int(
+    "PUBLIC_POST_PER_IP_MIN", 3000, 1, 1000000)
+PUBLIC_GET_PER_IP_MIN = _env_int(
+    "PUBLIC_GET_PER_IP_MIN", 6000, 1, 1000000)
 # Admin auth (element 18): NO lockout. The old 10-failures/10-min IP
 # lock refused even the correct password, so a stale saved password in
 # the owner's app — or a guessing CGNAT neighbour — imprisoned the
@@ -250,11 +339,15 @@ PUBLIC_GET_PER_IP_MIN = _env_int("PUBLIC_GET_PER_IP_MIN", 6000)
 # past a threshold. The wait is capped so attacker threads cannot pile
 # up unboundedly; the cap softens the rate bound under massive
 # parallelism, which is the accepted trade for never locking the owner.
-ADMIN_FAIL_DELAY_S = _env_float("ADMIN_FAIL_DELAY_S", 1.0)
-ADMIN_FAIL_MAX_WAIT_S = _env_float("ADMIN_FAIL_MAX_WAIT_S", 5.0)
-ADMIN_FAILURE_WINDOW_S = _env_int("ADMIN_FAILURE_WINDOW_S", 3600)
-ADMIN_GLOBAL_FAIL_ALERT = _env_int("ADMIN_GLOBAL_FAIL_ALERT", 20)
-ADMIN_FAIL_ALERT_COOLDOWN_S = _env_int("ADMIN_FAIL_ALERT_COOLDOWN_S", 3600)
+ADMIN_FAIL_DELAY_S = _env_float("ADMIN_FAIL_DELAY_S", 1.0, 0, 30)
+ADMIN_FAIL_MAX_WAIT_S = _env_float(
+    "ADMIN_FAIL_MAX_WAIT_S", 5.0, 0, 60)
+ADMIN_FAILURE_WINDOW_S = _env_int(
+    "ADMIN_FAILURE_WINDOW_S", 3600, 60, 2592000)
+ADMIN_GLOBAL_FAIL_ALERT = _env_int(
+    "ADMIN_GLOBAL_FAIL_ALERT", 20, 1, 100000)
+ADMIN_FAIL_ALERT_COOLDOWN_S = _env_int(
+    "ADMIN_FAIL_ALERT_COOLDOWN_S", 3600, 0, 2592000)
 SCHEDULED_RETRY_BASE_S = 60
 SCHEDULED_RETRY_MAX_S = 3600
 # Item 41: FCM topic messages are capped at 2048 bytes on the wire.
@@ -264,7 +357,7 @@ SCHEDULED_RETRY_MAX_S = 3600
 # rejects over-budget text explicitly instead of storing a poison
 # item that retries hourly forever; retries are capped too.
 FCM_TOPIC_MAX_BYTES = 2048
-ANNOUNCE_MAX_ATTEMPTS = _env_int("ANNOUNCE_MAX_ATTEMPTS", 8)
+ANNOUNCE_MAX_ATTEMPTS = _env_int("ANNOUNCE_MAX_ATTEMPTS", 8, 1, 100)
 SEND_CLAIM_STALE_S = 600   # a "sending" claim older than this is reclaimable
 MAX_SEND_AT_AHEAD_S = 366 * 86400
 # ---- support inbox tunables (element 10, 2.7.0) ----
@@ -275,11 +368,13 @@ MAX_SEND_AT_AHEAD_S = 366 * 86400
 # survives restarts), the stored-message cap and the admin-alert cooldown
 # are what bound a flood. No installId is taken with a message, so there
 # is deliberately no per-install limit to bind identity to.
-SUPPORT_PER_IP_HOUR = _env_int("SUPPORT_PER_IP_HOUR", 300)
-SUPPORT_GLOBAL_PER_HOUR = _env_int("SUPPORT_GLOBAL_PER_HOUR", 100)
-SUPPORT_MAX_STORED = _env_int("SUPPORT_MAX_STORED", 500)
+SUPPORT_PER_IP_HOUR = _env_int("SUPPORT_PER_IP_HOUR", 300, 0, 1000000)
+SUPPORT_GLOBAL_PER_HOUR = _env_int(
+    "SUPPORT_GLOBAL_PER_HOUR", 100, 0, 1000000)
+SUPPORT_MAX_STORED = _env_int("SUPPORT_MAX_STORED", 500, 1, 100000)
 SUPPORT_TEXT_MAX = 1000
-SUPPORT_ALERT_COOLDOWN_S = _env_int("SUPPORT_ALERT_COOLDOWN_S", 300)
+SUPPORT_ALERT_COOLDOWN_S = _env_int(
+    "SUPPORT_ALERT_COOLDOWN_S", 300, 0, 86400)
 # ---- support hardening tunables (element 15, 2.7.2) ----
 # Admin inbox page: count cap AND encoded-byte budget, whichever hits
 # first; hasMore/nextOffset say so explicitly instead of the old
@@ -287,44 +382,81 @@ SUPPORT_ALERT_COOLDOWN_S = _env_int("SUPPORT_ALERT_COOLDOWN_S", 300)
 # (~250 long messages rendered as an empty inbox).
 SUPPORT_PAGE_DEFAULT = 50
 SUPPORT_PAGE_MAX = 100
-SUPPORT_PAGE_BYTES = _env_int("SUPPORT_PAGE_BYTES", 256 * 1024)
+SUPPORT_PAGE_BYTES = _env_int(
+    "SUPPORT_PAGE_BYTES", 256 * 1024, 1024, 16777216)
 # Item 33: /support/replies gets the same encoded-byte budget
 # discipline as the admin inbox page, keeping the NEWEST
 # conversations (old clients ignore hasMore/nextCursor and simply
 # stop receiving an unbounded reply they silently truncated).
-SUPPORT_REPLIES_BYTES = _env_int("SUPPORT_REPLIES_BYTES", 256 * 1024)
+SUPPORT_REPLIES_BYTES = _env_int(
+    "SUPPORT_REPLIES_BYTES", 256 * 1024, 1024, 16777216)
 # A claimed alert slot is only spent once FCM actually accepts the
 # push: failures retry, and after the last failure the claim is
 # released so the next message re-alerts instead of the cooldown
 # silently swallowing the only notification.
-SUPPORT_ALERT_RETRY_S = _env_int("SUPPORT_ALERT_RETRY_S", 60)
-SUPPORT_ALERT_RETRIES = _env_int("SUPPORT_ALERT_RETRIES", 2)
+SUPPORT_ALERT_RETRY_S = _env_int("SUPPORT_ALERT_RETRY_S", 60, 0, 86400)
+SUPPORT_ALERT_RETRIES = _env_int("SUPPORT_ALERT_RETRIES", 2, 0, 20)
 # ---- support replies tunables (element 13, 2.7.2) ----
 # The conversation secret is a client-generated random id (UUID); only
 # its SHA-256 hash is stored. Fetching replies is a POST of the secrets
 # the phone holds (capped list), per-IP limited generously (shared NAT,
 # fetch on every app open) — a wrong secret simply matches nothing.
 SUPPORT_REPLY_MAX = 1000
-SUPPORT_MAX_REPLIES = _env_int("SUPPORT_MAX_REPLIES", 50)
-SUPPORT_FETCH_PER_IP_HOUR = _env_int("SUPPORT_FETCH_PER_IP_HOUR", 3000)
+SUPPORT_MAX_REPLIES = _env_int("SUPPORT_MAX_REPLIES", 50, 1, 1000)
+SUPPORT_FETCH_PER_IP_HOUR = _env_int(
+    "SUPPORT_FETCH_PER_IP_HOUR", 3000, 0, 1000000)
 SUPPORT_MAX_THREADS_FETCH = 50
 THREAD_SECRET_RE = re.compile(r"^[A-Za-z0-9_-]{32,64}$")
 # ---- element 20 tunables ----
-FCM_TIMEOUT_S = _env_float("FCM_TIMEOUT_S", 8)
-ALERT_RETRY_S = _env_int("ALERT_RETRY_S", 60)
-ALERT_RETRIES = _env_int("ALERT_RETRIES", 2)
-SCHEDULER_MAX_SLEEP_S = _env_int("SCHEDULER_MAX_SLEEP_S", 900)
-MAINTENANCE_INTERVAL_S = _env_int("MAINTENANCE_INTERVAL_S", 86400)
-PUBLIC_SECTION_CACHE_S = _env_int("PUBLIC_SECTION_CACHE_S", 20)
-ADMIN_SECTION_CACHE_S = _env_int("ADMIN_SECTION_CACHE_S", 5)
-STATS_CACHE_S = _env_int("STATS_CACHE_S", 60)
-PING_SKIP_MAX_AGE_S = _env_int("PING_SKIP_MAX_AGE_S", 6 * 3600)
-INSTALL_CACHE_TTL_S = _env_int("INSTALL_CACHE_TTL_S", 1200)
-HTTP_TIMEOUT_S = _env_float("HTTP_TIMEOUT_S", 15)
-MAX_HANDLER_THREADS = _env_int("MAX_HANDLER_THREADS", 64)
-DB_CONNECT_TIMEOUT_S = _env_int("DB_CONNECT_TIMEOUT_S", 5)
-DB_STATEMENT_TIMEOUT_MS = _env_int("DB_STATEMENT_TIMEOUT_MS", 5000)
-DB_LOCK_TIMEOUT_MS = _env_int("DB_LOCK_TIMEOUT_MS", 5000)
+FCM_TIMEOUT_S = _env_float("FCM_TIMEOUT_S", 8, 1, 60)
+ALERT_RETRY_S = _env_int("ALERT_RETRY_S", 60, 0, 86400)
+ALERT_RETRIES = _env_int("ALERT_RETRIES", 2, 0, 20)
+SCHEDULER_MAX_SLEEP_S = _env_int("SCHEDULER_MAX_SLEEP_S", 900, 10, 86400)
+MAINTENANCE_INTERVAL_S = _env_int(
+    "MAINTENANCE_INTERVAL_S", 86400, 60, 2592000)
+PUBLIC_SECTION_CACHE_S = _env_int(
+    "PUBLIC_SECTION_CACHE_S", 20, 0, 3600)
+ADMIN_SECTION_CACHE_S = _env_int("ADMIN_SECTION_CACHE_S", 5, 0, 3600)
+STATS_CACHE_S = _env_int("STATS_CACHE_S", 60, 0, 3600)
+PING_SKIP_MAX_AGE_S = _env_int(
+    "PING_SKIP_MAX_AGE_S", 6 * 3600, 0, 604800)
+INSTALL_CACHE_TTL_S = _env_int("INSTALL_CACHE_TTL_S", 1200, 0, 86400)
+HTTP_TIMEOUT_S = _env_float("HTTP_TIMEOUT_S", 15, 1, 120)
+MAX_HANDLER_THREADS = _env_int("MAX_HANDLER_THREADS", 64, 4, 1024)
+DB_CONNECT_TIMEOUT_S = _env_int("DB_CONNECT_TIMEOUT_S", 5, 1, 60)
+DB_STATEMENT_TIMEOUT_MS = _env_int(
+    "DB_STATEMENT_TIMEOUT_MS", 5000, 100, 120000)
+DB_LOCK_TIMEOUT_MS = _env_int("DB_LOCK_TIMEOUT_MS", 1500, 50, 60000)
+# Item 66: lock_timeout must fire BEFORE statement_timeout, or row
+# contention surfaces as 57014 (not retried) instead of 55P03
+# (retried). A misconfigured pair is clamped and reported, never
+# silently shipped equal again.
+if DB_LOCK_TIMEOUT_MS >= DB_STATEMENT_TIMEOUT_MS:
+    DB_LOCK_TIMEOUT_MS = max(50, DB_STATEMENT_TIMEOUT_MS // 2)
+    _env_issue("DB_LOCK_TIMEOUT_MS")
+# Item 63 (safe side): bounded admin/bridge lanes. Overflow is a
+# 429 BEFORE any password check / counter / DB touch, so a guessing
+# flood can occupy at most ADMIN_LANE_MAX handler threads (and at
+# most LANE_PER_IP_MAX of them from one address) instead of all 64;
+# the rest of the server (students, health, booking-status) keeps
+# its threads. Trade-off, accepted in the item: during a distributed
+# flood filling the whole lane the owner can also see 429 and must
+# retry — the correct password is still never lockout-refused once
+# a lane slot is held.
+ADMIN_LANE_MAX = _env_int("ADMIN_LANE_MAX", 8, 1, 64)
+BRIDGE_LANE_MAX = _env_int("BRIDGE_LANE_MAX", 4, 1, 64)
+LANE_PER_IP_MAX = _env_int("LANE_PER_IP_MAX", 2, 1, 16)
+# Total per-request deadline (item 63): the socket timeout alone is
+# per-recv, so a slow-loris dribble could hold a thread far past it.
+REQUEST_DEADLINE_S = _env_float("REQUEST_DEADLINE_S", 30, 5, 300)
+BRIDGE_REQUEST_DEADLINE_S = _env_float(
+    "BRIDGE_REQUEST_DEADLINE_S", 60, 5, 300)
+DELETE_MY_DATA_PER_IP_HOUR = _env_int(
+    "DELETE_MY_DATA_PER_IP_HOUR", 30, 0, 10000)
+# Item 66: DB retry budget — backoff+jitter under a total deadline,
+# long enough for a Neon wake (57P03), never an unbounded loop.
+DB_RETRY_BUDGET_S = _env_float("DB_RETRY_BUDGET_S", 12, 0, 60)
+DB_RETRY_MAX_ATTEMPTS = _env_int("DB_RETRY_MAX_ATTEMPTS", 4, 1, 10)
 
 WILAYA_NAMES = {
     "1": "أدرار", "2": "الشلف", "3": "الأغواط", "4": "أم البواقي",
@@ -345,8 +477,33 @@ WILAYA_NAMES = {
 }
 
 
+_ARABIC_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩", "0123456789")
+
+
+def _clean_wilaya(value):
+    """Canonical wilaya code "1".."58" or "" (item 62 V3).
+
+    The old `value.isdigit() and 1 <= int(value) <= 58` 500ed on
+    hostile input: "²".isdigit() is True but int("²") raises, and a
+    several-thousand-digit string trips Python's int digit limit.
+    Only ASCII/Arabic-Indic digits, at most 3 of them, ever reach
+    int() here; bool/float/dict/list are simply not a wilaya."""
+    if isinstance(value, bool):
+        return ""
+    if isinstance(value, int):
+        return str(value) if 1 <= value <= 58 else ""
+    if not isinstance(value, str):
+        return ""
+    text = value.strip().translate(_ARABIC_DIGITS)
+    if not text or len(text) > 3 or not text.isascii() \
+            or not text.isdigit():
+        return ""
+    number = int(text)
+    return str(number) if 1 <= number <= 58 else ""
+
+
 def wilaya_label(code):
-    code = str(code or "").strip()
+    code = _clean_wilaya(code)
     if code in WILAYA_NAMES:
         return code + " " + WILAYA_NAMES[code]
     return "غير معروفة بعد"
@@ -373,35 +530,131 @@ def now_iso():
     return datetime.now(timezone.utc).isoformat()
 
 
+# Item 67: type repairs are counted and logged (key + shape only,
+# never values), and the poisoned shape is quarantined by name in
+# state instead of being silently zeroed — a corrupt section used
+# to either 500 every DB path or vanish without a trace.
+_ensure_repair_counts = {}
+
+
+def _ensure_repair(data, key, detail):
+    _ensure_repair_counts[key] = _ensure_repair_counts.get(key, 0) + 1
+    quarantine = data.get("_quarantine")
+    if not isinstance(quarantine, dict):
+        quarantine = {}
+    quarantine[key] = detail
+    data["_quarantine"] = quarantine
+    if _ensure_repair_counts[key] == 1:
+        print("state repair: %s (%s)" % (key, detail),
+              file=sys.stderr, flush=True)
+
+
+def _booking_stop_default():
+    return {"stopped": False, "message": "", "updatedAt": None}
+
+
 def ensure(data):
     if not isinstance(data, dict):
         data = {}
-    data.setdefault("installs", {})
-    data.setdefault("announcements", [])
-    data.setdefault("bookingHealth", [])
-    data.setdefault("banner", {"on": False, "text": "", "wilaya": "", "id": 0})
-    data.setdefault("lastAdminAlertAt", 0)
-    data.setdefault("lastNewInstallAlertAt", 0)
-    if not isinstance(data.get("supportMessages"), list):
-        data["supportMessages"] = []
-    if not isinstance(data.get("bridgeTombstones"), list):
-        # Deleted bridged conversations/announcements (items 39/44):
-        # a late snapshot retry must not resurrect what the owner
-        # deleted. Entries: {"id": root-or-ann:id, "at": epoch}.
-        data["bridgeTombstones"] = []
-    data.setdefault("lastSupportAlertAt", 0)
-    data.setdefault("lastPruneAt", 0)
+    if not isinstance(data.get("installs"), dict):
+        if "installs" in data:
+            _ensure_repair(data, "installs",
+                           type(data.get("installs")).__name__)
+        data["installs"] = {}
+    else:
+        bad = [k for k, v in data["installs"].items()
+               if not isinstance(v, dict)]
+        if bad:
+            _ensure_repair(data, "installs_rows", str(len(bad)))
+            for key in bad:
+                del data["installs"][key]
+    for section in ("announcements", "bookingHealth",
+                    "supportMessages", "bridgeTombstones"):
+        value = data.get(section)
+        if not isinstance(value, list):
+            if section in data:
+                _ensure_repair(data, section, type(value).__name__)
+            data[section] = []
+        else:
+            kept = [row for row in value if isinstance(row, dict)]
+            if section == "bridgeTombstones":
+                # Deleted bridged conversations/announcements
+                # (items 39/44): a late snapshot retry must not
+                # resurrect what the owner deleted. Entries:
+                # {"id": root-or-ann:id, "at": epoch}. A tombstone
+                # with a non-numeric "at" used to poison maintenance
+                # forever (item 67); it is dropped and counted.
+                kept = [row for row in kept
+                        if _safe_float(row.get("at"), None) is not None]
+            if len(kept) != len(value):
+                _ensure_repair(data, section + "_rows",
+                               str(len(value) - len(kept)))
+                data[section] = kept
+    banner = data.get("banner")
+    if not isinstance(banner, dict):
+        if "banner" in data:
+            _ensure_repair(data, "banner", type(banner).__name__)
+        data["banner"] = {"on": False, "text": "", "wilaya": "",
+                          "id": 0}
+    else:
+        clean_banner = {
+            "on": banner.get("on") is True,
+            "text": banner.get("text") if isinstance(
+                banner.get("text"), str) else "",
+            "wilaya": _clean_wilaya(banner.get("wilaya", "")),
+            "id": banner.get("id") if isinstance(
+                banner.get("id"), int)
+            and not isinstance(banner.get("id"), bool) else 0}
+        if clean_banner != banner:
+            _ensure_repair(data, "banner_fields", "shape")
+            data["banner"] = clean_banner
+    # Kill-switch (2026-12-24): per-server persisted booking stop.
+    stop = data.get("bookingStop")
+    if not isinstance(stop, dict):
+        if "bookingStop" in data:
+            _ensure_repair(data, "bookingStop", type(stop).__name__)
+        data["bookingStop"] = _booking_stop_default()
+    else:
+        clean_stop = {
+            "stopped": stop.get("stopped") is True,
+            "message": stop.get("message") if isinstance(
+                stop.get("message"), str) else "",
+            "updatedAt": stop.get("updatedAt") if isinstance(
+                stop.get("updatedAt"), str) else None}
+        if clean_stop != stop:
+            _ensure_repair(data, "bookingStop_fields", "shape")
+            data["bookingStop"] = clean_stop
+    for stamp in ("lastAdminAlertAt", "lastNewInstallAlertAt",
+                  "lastSupportAlertAt", "lastPruneAt"):
+        if stamp not in data:
+            data[stamp] = 0
+        elif _safe_float(data.get(stamp), None) is None:
+            _ensure_repair(data, stamp, type(data.get(stamp)).__name__)
+            data[stamp] = 0
     if not isinstance(data.get("adminUpdate"), dict):
         # Admin trial channel: absent/corrupt means "no trial build",
         # never a half-formed record the app might act on.
+        if data.get("adminUpdate") is not None:
+            _ensure_repair(data, "adminUpdate",
+                           type(data.get("adminUpdate")).__name__)
         data["adminUpdate"] = None
-    if not isinstance(data.get("_stateVersion"), int):
+    version = data.get("_stateVersion")
+    if isinstance(version, bool) or not isinstance(version, int) \
+            or version < 0:
+        if "_stateVersion" in data:
+            _ensure_repair(data, "_stateVersion",
+                           type(version).__name__)
         data["_stateVersion"] = 0
     return data
 
 
 DATABASE_URL = os.environ.get("DATABASE_URL", "")
 _db_ready = False
+# Item 68: distinguishes "DB never succeeded since boot"
+# (misconfiguration: /health 503) from a later transient
+# outage after a success (/health stays 200, no restart
+# loop). Set only by a committed DB operation / probe.
+_db_ever_ok = False
 _db_status = {"ok": None, "at": 0.0, "error": None}
 _scheduler_wake = threading.Event()
 
@@ -507,12 +760,33 @@ def _db():
     return _connect()
 
 
+# Item 67: projection casts must not raise 22P02 on a poisoned
+# stamp/version written outside the API — a non-numeric value reads
+# as 0 here and ensure() repairs (counted/logged) on the next write.
+_SQL_NUMERIC_RE = r"^-?[0-9]+(\.[0-9]+)?([eE][+-]?[0-9]+)?$"
+_SQL_STATE_VERSION = (
+    "(CASE WHEN data->>'_stateVersion' ~ '^[0-9]+$' "
+    "THEN (data->>'_stateVersion')::bigint ELSE 0 END)")
+
+
+def _sql_stamp(key):
+    return ("(CASE WHEN data->>'%s' ~ '%s' "
+            "THEN (data->>'%s')::double precision ELSE 0 END)"
+            % (key, _SQL_NUMERIC_RE, key))
+
+
 def _db_init(cur):
-    global _db_ready
-    if not _db_ready:
-        cur.execute("CREATE TABLE IF NOT EXISTS kv ("
-                    "id int PRIMARY KEY, data jsonb NOT NULL)")
-        _db_ready = True
+    """CREATE the kv table if this process has not yet seen a
+    committed init. Returns True when the CREATE ran in this
+    transaction; _db_retry flips _db_ready only AFTER commit
+    (item 67) — the old in-transaction flip meant a rolled-back
+    first transaction (fresh/restored DB) never re-ran CREATE and
+    every later query 42P01ed until restart while /health said ok."""
+    if _db_ready:
+        return False
+    cur.execute("CREATE TABLE IF NOT EXISTS kv ("
+                "id int PRIMARY KEY, data jsonb NOT NULL)")
+    return True
 
 
 _PROGRAMMING_ERRORS = (TypeError, KeyError, ValueError, AttributeError,
@@ -532,8 +806,22 @@ def _is_transient_db_error(exc, phase):
         return False
     sqlstate = getattr(exc, "sqlstate", None)
     if sqlstate:
-        return (sqlstate[:2] in ("08", "40", "53")
-                or sqlstate in ("57P01", "55P03"))
+        # Item 66 explicit map. Transient: connection class (except
+        # 08P01 protocol violation — retrying the same bytes cannot
+        # heal it), serialization/deadlock, lock-not-available
+        # (55P03, reachable now that lock_timeout < statement_
+        # timeout), Neon wake/shutdown (57P01/57P02/57P03), and
+        # too-many-connections. NOT transient: 53000/53100/53200
+        # (disk/memory — retrying worsens it), 57014 statement
+        # timeout (a genuinely long statement; contention now
+        # exits as 55P03 first), 42P01 (handled by bounded
+        # re-init in _db_retry, item 67), everything else.
+        if sqlstate == "08P01":
+            return False
+        return (sqlstate[:2] == "08"
+                or sqlstate in ("40001", "40P01", "55P03",
+                                "57P01", "57P02", "57P03",
+                                "53300", "53400"))
     if phase in ("connect", "commit"):
         return True
     if isinstance(exc, OSError):
@@ -552,28 +840,44 @@ def _db_retry(work):
     commit re-runs work() on the committed state, so in-memory guard
     counters are recorded by callers only after transact() returns,
     and alert claims are recognised on the re-run instead of being
-    swallowed (see the booking/support duplicate paths)."""
+    swallowed (see the booking/support duplicate paths).
+
+    Item 66: retries use exponential backoff + jitter under a total
+    budget (DB_RETRY_BUDGET_S / DB_RETRY_MAX_ATTEMPTS) — a single
+    0.5 s retry could not cover a Neon wake (57P03), and retrying
+    lock contention without backoff just re-collides. Item 67:
+    _db_ready flips only after commit, and a 42P01 (table dropped
+    under a live process / restored DB) gets exactly one bounded
+    re-init instead of 500ing until restart."""
     import contextlib
+    global _db_ready, _db_ever_ok
     last = None
-    for delay in (0, 0.5):
-        if delay:
-            time.sleep(delay)
+    reinitialized = False
+    deadline = time.monotonic() + max(0.0, DB_RETRY_BUDGET_S)
+    attempt = 0
+    while True:
+        attempt += 1
         phase = "connect"
         try:
             with contextlib.ExitStack() as stack:
                 conn = stack.enter_context(_db())
                 cur = stack.enter_context(conn.cursor())
                 phase = "work"
-                _db_init(cur)
+                init_ran = _db_init(cur)
                 result = work(cur)
                 phase = "commit"
                 conn.commit()
+            if init_ran:
+                _db_ready = True
+            _db_ever_ok = True
             _db_status.update(ok=True, at=time.time(), error=None)
             return result
         except DbUnavailable:
             raise
         except Exception as exc:
-            if not _is_transient_db_error(exc, phase):
+            sqlstate = getattr(exc, "sqlstate", None)
+            reinit = (sqlstate == "42P01" and not reinitialized)
+            if not reinit and not _is_transient_db_error(exc, phase):
                 print("db work error (not retried):",
                       type(exc).__name__,
                       re.sub(r"postgres(ql)?://\S+", "[db]",
@@ -581,14 +885,26 @@ def _db_retry(work):
                       file=sys.stderr, flush=True)
                 raise
             last = exc
+            if reinit:
+                reinitialized = True
+                _db_ready = False
+                print("db table missing (42P01); one bounded "
+                      "re-init", file=sys.stderr, flush=True)
             with _ipv4_lock:
                 _ipv4_cache["at"] = 0.0
             err = type(exc).__name__ + ": " + re.sub(
                 r"postgres(ql)?://\S+", "[db]", str(exc))[:200]
             _db_status.update(ok=False, at=time.time(), error=err)
-            print("db attempt failed:", err, file=sys.stderr, flush=True)
+            print("db attempt failed:", err, file=sys.stderr,
+                  flush=True)
+            if attempt >= max(1, DB_RETRY_MAX_ATTEMPTS):
+                break
+            delay = min(4.0, 0.5 * (2 ** (attempt - 1))) \
+                + random.uniform(0, 0.25)
+            if time.monotonic() + delay > deadline:
+                break
+            time.sleep(delay)
     raise DbUnavailable(type(last).__name__ if last else "unknown")
-
 
 # ---- versioned serialized caches (element 20) ----
 # The whole-state cache holds the exact serialized snapshot that was
@@ -749,7 +1065,9 @@ def load_cached(max_age=None):
 _SECTION_DEFAULTS = {"announcements": [], "banner": {"on": False,
                      "text": "", "wilaya": "", "id": 0},
                      "supportMessages": [], "bookingHealth": [],
-                     "adminUpdate": None}
+                     "adminUpdate": None,
+                     "bookingStop": {"stopped": False, "message": "",
+                                     "updatedAt": None}}
 
 
 def load_section(name, max_age=None):
@@ -768,9 +1086,8 @@ def load_section(name, max_age=None):
         if _storage_mode() == "db":
             def work(cur):
                 cur.execute(
-                    "SELECT data->%s, COALESCE("
-                    "(data->>'_stateVersion')::bigint, 0) "
-                    "FROM kv WHERE id=1", (name,))
+                    "SELECT data->%s, " + _SQL_STATE_VERSION +
+                    " FROM kv WHERE id=1", (name,))
                 row = cur.fetchone()
                 if row is None:
                     if 3 in _state_row_ids(cur):
@@ -880,12 +1197,13 @@ def _run_mutator(mutator, data, allow_shrink):
     before_json = json.dumps(data, ensure_ascii=False, sort_keys=True)
     before_ann = json.dumps(data.get("announcements"), sort_keys=True)
     before_banner = json.dumps(data.get("banner"), sort_keys=True)
+    before_stop = json.dumps(data.get("bookingStop"), sort_keys=True)
     result, dirty = mutator(data)
     if not dirty:
         after_json = json.dumps(data, ensure_ascii=False, sort_keys=True)
         if after_json != before_json:
             raise RuntimeError("mutator_changed_state_but_dirty_false")
-        return result, False, None, False, False
+        return result, False, None, False, False, False
     if _shrink_refused(before_count, _record_count(data), allow_shrink):
         raise DbUnavailable("shrink_guard")
     data["_stateVersion"] = int(data.get("_stateVersion", 0)) + 1
@@ -894,7 +1212,9 @@ def _run_mutator(mutator, data, allow_shrink):
             json.dumps(data.get("announcements"), sort_keys=True)
             != before_ann,
             json.dumps(data.get("banner"), sort_keys=True)
-            != before_banner)
+            != before_banner,
+            json.dumps(data.get("bookingStop"), sort_keys=True)
+            != before_stop)
 
 
 def transact(mutator, allow_shrink=False):
@@ -951,15 +1271,16 @@ def transact(mutator, allow_shrink=False):
             if row is None or not isinstance(row[0], dict):
                 raise DbUnavailable("state_row_missing")
             data = ensure(row[0])
-            result, dirty, serialized, ann_changed, banner_changed = \
-                _run_mutator(mutator, data, allow_shrink)
+            (result, dirty, serialized, ann_changed, banner_changed,
+             stop_changed) = _run_mutator(mutator, data, allow_shrink)
             if dirty:
                 cur.execute(
                     "UPDATE kv SET data=%s::jsonb WHERE id=1",
                     (serialized,))
-            return result, data, serialized, ann_changed, banner_changed
-        result, data, serialized, ann_changed, banner_changed = \
-            _db_retry(work)
+            return (result, data, serialized, ann_changed,
+                    banner_changed, stop_changed)
+        (result, data, serialized, ann_changed, banner_changed,
+         stop_changed) = _db_retry(work)
         # Only after the commit succeeded: cache the exact committed
         # snapshot (or the locked read when nothing was written).
         _cache_put(data, serialized)
@@ -970,14 +1291,17 @@ def transact(mutator, allow_shrink=False):
         if banner_changed:
             _section_cache_invalidate(
                 "banner", data.get("_stateVersion", 0))
+        if stop_changed:
+            _section_cache_invalidate(
+                "bookingStop", data.get("_stateVersion", 0))
         return result
     if not _lock.acquire(timeout=10):
         raise DbUnavailable("state_lock_timeout")
     try:
         with _file_lock():
             data = _read_state_file()
-            result, dirty, serialized, ann_changed, banner_changed = \
-                _run_mutator(mutator, data, allow_shrink)
+            (result, dirty, serialized, ann_changed, banner_changed,
+             stop_changed) = _run_mutator(mutator, data, allow_shrink)
             if dirty:
                 tmp = DATA_FILE + ".tmp"
                 with open(tmp, "w", encoding="utf-8") as fh:
@@ -994,6 +1318,9 @@ def transact(mutator, allow_shrink=False):
         _wake_scheduler()
     if banner_changed:
         _section_cache_invalidate("banner", data.get("_stateVersion", 0))
+    if stop_changed:
+        _section_cache_invalidate(
+            "bookingStop", data.get("_stateVersion", 0))
     return result
 
 
@@ -1009,12 +1336,12 @@ def _ping_known_db(install_id, fields):
             "UPDATE kv SET data = jsonb_set("
             "jsonb_set(data, ARRAY['installs', %s], "
             "(data->'installs'->%s) || %s::jsonb), "
-            "'{_stateVersion}', to_jsonb(COALESCE("
-            "(data->>'_stateVersion')::bigint, 0) + 1)) "
+            "'{_stateVersion}', to_jsonb("
+            + _SQL_STATE_VERSION + " + 1)) "
             "WHERE id=1 AND jsonb_typeof(data->'installs'->%s) "
             "= 'object' "
             "RETURNING data->'installs'->%s, "
-            "(data->>'_stateVersion')::bigint",
+            + _SQL_STATE_VERSION,
             (install_id, install_id,
              json.dumps(fields, ensure_ascii=False),
              install_id, install_id))
@@ -1043,7 +1370,7 @@ def _booking_alert_owed(health, last_alert_at, now):
                 and (_ts_of(h.get("at")) or 0) >= now - 3600}
     if len(distinct) < ALERT_DISTINCT_FAILS:
         return None, last_alert_at, False
-    last = float(last_alert_at or 0)
+    last = _safe_float(last_alert_at)
     if last == now:
         return len(distinct), last, False
     if now - last >= ALERT_COOLDOWN_S:
@@ -1129,8 +1456,8 @@ def _booking_report_db(row, install_id, ip, now):
         cur.execute(
             "SELECT data->'bookingHealth', "
             "data->'installs'->%s, "
-            "COALESCE((data->>'lastAdminAlertAt')::double precision, 0), "
-            "COALESCE((data->>'_stateVersion')::bigint, 0) "
+            + _sql_stamp("lastAdminAlertAt") + ", "
+            + _SQL_STATE_VERSION + " "
             "FROM kv WHERE id=1 FOR UPDATE",
             (install_id if INSTALL_ID_RE.match(install_id) else "",))
         found = cur.fetchone()
@@ -1144,7 +1471,7 @@ def _booking_report_db(row, install_id, ip, now):
         if not isinstance(health, list):
             raise DbUnavailable("state_row_corrupt")
         result, health, last_alert_at, dirty = _booking_report_apply(
-            health, inst, float(last_alert_at or 0), row,
+            health, inst, _safe_float(last_alert_at), row,
             install_id, ip, now)
         if dirty:
             cur.execute(
@@ -1152,12 +1479,12 @@ def _booking_report_db(row, install_id, ip, now):
                 "jsonb_set(jsonb_set(data, '{bookingHealth}', "
                 "%s::jsonb), '{lastAdminAlertAt}', "
                 "to_jsonb(%s::double precision)), "
-                "'{_stateVersion}', to_jsonb(COALESCE("
-                "(data->>'_stateVersion')::bigint, 0) + 1)) "
+                "'{_stateVersion}', to_jsonb("
+                + _SQL_STATE_VERSION + " + 1)) "
                 "WHERE id=1 "
-                "RETURNING (data->>'_stateVersion')::bigint",
+                "RETURNING " + _SQL_STATE_VERSION,
                 (json.dumps(health, ensure_ascii=False),
-                 float(last_alert_at or 0)))
+                 _safe_float(last_alert_at)))
             updated = cur.fetchone()
             version = int(updated[0]) if updated else version + 1
         return result, version, dirty
@@ -1258,18 +1585,26 @@ def _record_admin_failure(now=None):
     def mutate(state):
         cut = now - ADMIN_FAILURE_WINDOW_S
         failures = [t for t in state.get("failures", [])
-                    if isinstance(t, (int, float)) and t >= cut]
+                    if isinstance(t, (int, float))
+                    and not isinstance(t, bool)
+                    and math.isfinite(t) and t >= cut]
         failures.append(now)
         state["failures"] = failures[-1000:]
         delay = max(0.0, ADMIN_FAIL_DELAY_S)
-        reply_at = max(now + delay, float(state.get("nextSlot") or 0)
-                       + (delay if float(state.get("nextSlot") or 0) > now
-                          else 0.0))
+        next_slot = _safe_float(state.get("nextSlot"))
+        reply_at = max(now + delay, next_slot
+                       + (delay if next_slot > now else 0.0))
+        # Item 63: nextSlot persists across deploys (never reset),
+        # but its horizon is capped at the max wait — a flood must
+        # not push it hours ahead so every later failure waits the
+        # cap for hours. Spacing up to the cap is preserved.
+        reply_at = min(reply_at,
+                       now + max(delay, ADMIN_FAIL_MAX_WAIT_S))
         state["nextSlot"] = reply_at
         wait = min(max(0.0, ADMIN_FAIL_MAX_WAIT_S), reply_at - now)
         alert = None
         if (len(failures) >= ADMIN_GLOBAL_FAIL_ALERT
-                and now - float(state.get("lastAlertAt") or 0)
+                and now - _safe_float(state.get("lastAlertAt"))
                 >= ADMIN_FAIL_ALERT_COOLDOWN_S):
             state["lastAlertAt"] = now
             alert = (len(failures), now)
@@ -1291,7 +1626,9 @@ def _admin_failure_count(now=None):
         return _admin_counter_transact(
             lambda state: (sum(1 for t in state.get("failures", [])
                                if isinstance(t, (int, float))
-                               and t >= cut), False))
+                               and not isinstance(t, bool)
+                               and math.isfinite(t) and t >= cut),
+                           False))
     except Exception:
         return 0
 
@@ -1308,6 +1645,7 @@ def db_probe():
                           error="storage_unconfigured")
         return False
     if mode == "file":
+        globals()["_db_ever_ok"] = True
         _db_status.update(ok=True, at=time.time(), error=None)
         return True
     try:
@@ -1315,6 +1653,7 @@ def db_probe():
                 conn.cursor() as cur:
             cur.execute("SELECT 1")
             cur.fetchone()
+        globals()["_db_ever_ok"] = True
         _db_status.update(ok=True, at=time.time(), error=None)
         return True
     except Exception as exc:
@@ -1373,11 +1712,17 @@ def _fcm_access_token_locked(sa):
 
 def parse_send_at(value):
     """Accept epoch ms/s or ISO string; return aware datetime or None."""
-    if value is None or value == "":
+    if value is None or value == "" or isinstance(value, bool):
         return None
     try:
-        if isinstance(value, (int, float)) or str(value).strip().isdigit():
+        if isinstance(value, (int, float)) or (
+                isinstance(value, str)
+                and value.strip().isascii()
+                and value.strip().isdigit()
+                and len(value.strip()) <= 18):
             ts = float(value)
+            if not math.isfinite(ts):
+                return None
             if ts > 1e11:
                 ts /= 1000.0
             return datetime.fromtimestamp(ts, timezone.utc)
@@ -1398,6 +1743,11 @@ _ip_hits = {}        # (bucket, ip) -> deque[timestamps]
 _ping_buckets = {}   # installId -> [tokens, updated_at]
 _admin_failures = {}  # ip -> deque[timestamps] (logging only, no lockout)
 _bridge_fail_slot = [0.0]  # next bridge-auth failure reply time (item 39)
+# Item 63: bridge failures counted separately from admin
+# failures — neither counter ever touches the other, so a
+# bridge-secret flood cannot inflate the admin alert (or
+# vice versa) and lane overflow touches neither.
+_bridge_failures = deque()
 
 
 def _reset_guard_state(clear_persistent=True):
@@ -1409,6 +1759,8 @@ def _reset_guard_state(clear_persistent=True):
         _ping_buckets.clear()
         _admin_failures.clear()
         _bridge_fail_slot[0] = 0.0
+        _bridge_failures.clear()
+    _lane_reset()
     with _cache_lock:
         _cache.update(json=None, at=0.0, version=-1)
         _section_cache.clear()
@@ -1571,9 +1923,21 @@ def _install_hash(install_id):
 
 
 def _safe_int(value, lo, hi):
+    """Clamped int from hostile input (item 62 V3): 1e999 parses
+    to inf and int(inf) raised OverflowError (uncaught -> 500 on
+    unauthenticated paths); NaN, bool, "²" and thousand-digit
+    strings are likewise just lo, never an exception."""
+    if isinstance(value, bool) or value is None:
+        return lo
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            return lo
+        return max(lo, min(hi, int(value)))
+    if isinstance(value, str) and len(value.strip()) > 18:
+        return lo
     try:
         return max(lo, min(hi, int(value or 0)))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return lo
 
 
@@ -1701,7 +2065,7 @@ def _support_replies_page(conversations, budget, offset=0):
 def _claim_support_alert(data, now):
     """Claim the admin-alert push slot under the state lock (cooldown),
     returning the unread count to announce or None."""
-    if now - float(data.get("lastSupportAlertAt", 0) or 0) \
+    if now - _safe_float(data.get("lastSupportAlertAt")) \
             >= SUPPORT_ALERT_COOLDOWN_S:
         data["lastSupportAlertAt"] = now
         return _support_unread(data)
@@ -1714,7 +2078,7 @@ def _release_alert_claim(field, claim):
     alert. Only our own claim is released — a newer claim (a
     later event already re-alerted) stays spent."""
     def mutate(data):
-        if float(data.get(field, 0) or 0) == claim:
+        if _safe_float(data.get(field)) == claim:
             data[field] = 0
             return True, True
         return False, False
@@ -1730,7 +2094,7 @@ def _release_support_alert(claim):
 
 def _release_admin_alert_claim(claim):
     def mutate(state):
-        if float(state.get("lastAlertAt", 0) or 0) == claim:
+        if _safe_float(state.get("lastAlertAt")) == claim:
             state["lastAlertAt"] = 0
             return True, True
         return False, False
@@ -1811,7 +2175,7 @@ def _support_alert_retry(claim, attempt):
     unread (the admin may have read them meanwhile); refresh the
     unread count so the push never announces a stale number."""
     def check(data):
-        if float(data.get("lastSupportAlertAt", 0) or 0) != claim:
+        if _safe_float(data.get("lastSupportAlertAt")) != claim:
             return None, False
         unread = _support_unread(data)
         if unread == 0:
@@ -1904,7 +2268,7 @@ def _support_duplicate_alert(data, now):
     unread = _support_unread(data)
     if unread == 0:
         return None, False
-    if float(data.get("lastSupportAlertAt", 0) or 0) == now:
+    if _safe_float(data.get("lastSupportAlertAt")) == now:
         return unread, False
     alert = _claim_support_alert(data, now)
     return alert, alert is not None
@@ -2058,9 +2422,10 @@ def _bridge_auth_failure_delay(now=None):
     if not delay:
         return 0.0
     with _guard_lock:
-        nxt = _bridge_fail_slot[0]
+        nxt = _safe_float(_bridge_fail_slot[0])
         reply_at = max(now + delay,
                        nxt + (delay if nxt > now else 0.0))
+        reply_at = min(reply_at, now + max(delay, 5.0))
         _bridge_fail_slot[0] = reply_at
     return min(5.0, max(0.0, reply_at - now))
 
@@ -2146,7 +2511,8 @@ def _bridge_forward_support(root_id):
     if not (BRIDGE_FORWARD_SUPPORT and _bridge_enabled()):
         return
     def work():
-        for msg in load_section("supportMessages"):
+        stored = load_section("supportMessages")
+        for msg in stored if isinstance(stored, list) else []:
             if isinstance(msg, dict) \
                     and str(msg.get("id")) == str(root_id):
                 _bridge_post("/bridge/support",
@@ -2195,7 +2561,8 @@ def _bridge_tombstone_add(data, key, now=None):
     cut = now - BRIDGE_TOMBSTONE_DAYS * 86400
     kept = [t for t in data.get("bridgeTombstones", [])
             if isinstance(t, dict) and t.get("id") != key
-            and float(t.get("at") or 0) >= cut]
+            and _safe_float(t.get("at"), None) is not None
+            and _safe_float(t.get("at")) >= cut]
     kept.append({"id": key, "at": now})
     kept = kept[-BRIDGE_TOMBSTONE_MAX:]
     changed = kept != data.get("bridgeTombstones")
@@ -2556,17 +2923,17 @@ def _scheduler_state():
         def work(cur):
             cur.execute(
                 "SELECT data->'announcements', "
-                "COALESCE((data->>'lastPruneAt')::double precision, 0) "
-                "FROM kv WHERE id=1")
+                + _sql_stamp("lastPruneAt") +
+                " FROM kv WHERE id=1")
             row = cur.fetchone()
             if row is None:
                 if 3 in _state_row_ids(cur):
                     raise DbUnavailable("state_row_missing")
                 return [], 0.0
-            return row[0] or [], float(row[1] or 0)
+            return row[0] or [], _safe_float(row[1])
         return _db_retry(work)
     data = _read_state_file()
-    return data["announcements"], float(data.get("lastPruneAt", 0) or 0)
+    return data["announcements"], _safe_float(data.get("lastPruneAt"))
 
 
 def _next_due_at(announcements, now):
@@ -2592,23 +2959,43 @@ def _run_maintenance(now=None):
         removed = _prune_expired(data, now)
         cut = now - 30 * 86400
         before_health = len(data["bookingHealth"])
-        data["bookingHealth"] = [
-            h for h in data["bookingHealth"]
-            if (_ts_of(h.get("at")) or 0) >= cut][-2000:]
+        # Item 67: poison rows (non-dict health row, non-numeric
+        # tombstone "at") are dropped and counted, never raise —
+        # one such row used to wedge maintenance forever: no
+        # lastPruneAt stamp, no pruning, silently, every day.
+        poison = 0
+        kept_health = []
+        for h in data["bookingHealth"]:
+            if not isinstance(h, dict) or _ts_of(h.get("at")) is None:
+                poison += 1
+                continue
+            if _ts_of(h.get("at")) >= cut:
+                kept_health.append(h)
+        data["bookingHealth"] = kept_health[-2000:]
         tomb_cut = now - BRIDGE_TOMBSTONE_DAYS * 86400
-        data["bridgeTombstones"] = [
-            t for t in data.get("bridgeTombstones", [])
-            if isinstance(t, dict)
-            and float(t.get("at") or 0) >= tomb_cut
-        ][-BRIDGE_TOMBSTONE_MAX:]
+        kept_tombs = []
+        for tomb in data.get("bridgeTombstones", []):
+            at = _safe_float(tomb.get("at"), None) \
+                if isinstance(tomb, dict) else None
+            if at is None:
+                poison += 1
+                continue
+            if at >= tomb_cut:
+                kept_tombs.append(tomb)
+        data["bridgeTombstones"] = kept_tombs[-BRIDGE_TOMBSTONE_MAX:]
+        # Stamped unconditionally in the same write (item 67): a
+        # poisoned row can no longer block the stamp.
         data["lastPruneAt"] = now
-        return (removed, before_health - len(data["bookingHealth"])), True
+        return (removed, before_health - len(data["bookingHealth"]),
+                poison), True
 
-    removed, health_removed = transact(mutate, allow_shrink=True)
+    removed, health_removed, poison = transact(
+        mutate, allow_shrink=True)
     _forget_installs(removed)
-    if removed or health_removed:
-        print("maintenance: pruned %d expired installs, %d health rows"
-              % (len(removed), health_removed),
+    if removed or health_removed or poison:
+        print("maintenance: pruned %d expired installs, %d health "
+              "rows, %d poison rows"
+              % (len(removed), health_removed, poison),
               file=sys.stderr, flush=True)
     return len(removed)
 
@@ -2682,13 +3069,29 @@ def fcm_payload(title, body_text, ann_id=None, topic=None,
     else:
         stamp = int(now if now is not None else time.time())
         bell_id = "push-%s-%d" % (typ, stamp)
+    android = {"priority": "high"}
+    if ann_id:
+        # Item 58 (server half): tag + collapse_key carry the
+        # announcement id, so a crash-after-FCM-accept resend
+        # (claim reclaimed at 600 s) REPLACES the tray entry
+        # instead of stacking a second copy. The tag is inside
+        # fcm_payload_bytes, so the 2048 budget stays exact.
+        android["collapse_key"] = bell_id
+        android["notification"] = {"tag": bell_id}
+    elif typ in ("admin_alert", "support"):
+        # Item 62 rider: admin alerts share one stable tray tag —
+        # repeated alerts replace, never stack — while the bell
+        # id above stays unique per alert for the in-app list.
+        # Fail-soft: no id is required for the push to be valid.
+        android["collapse_key"] = "admin-alert"
+        android["notification"] = {"tag": "admin-alert"}
     return {"message": {
         "topic": topic or FCM_TOPIC,
         "notification": {"title": title, "body": body_text},
         "data": {"type": typ, "title": title, "body": body_text,
                  "id": bell_id,
                  "dest": FCM_DEST_BY_TYPE.get(typ, "announcements")},
-        "android": {"priority": "high"},
+        "android": android,
     }}
 
 
@@ -2704,7 +3107,7 @@ def fcm_payload_bytes(title, body_text, ann_id=None, topic=None,
 
 
 def _fcm_retry_after_s(detail):
-    match = re.search(r"retry_after=(\d+)", str(detail))
+    match = re.search(r"retry_after=(\d{1,9})", str(detail))
     return int(match.group(1)) if match else 0
 
 
@@ -2733,6 +3136,18 @@ def send_fcm(title, body_text, ann_id=None, topic=None, typ="announcement"):
         return False, "firebase_not_configured"
     try:
         sa = json.loads(raw)
+        if not isinstance(sa, dict) or not all(
+                isinstance(sa.get(k), str) and sa.get(k)
+                for k in ("project_id", "client_email",
+                          "private_key")):
+            raise ValueError("service account shape")
+    except Exception:
+        # Item 68: a malformed service account will never heal on
+        # retry — permanent, so the announcement ends pushStatus
+        # failed instead of retrying as "transient" to the cap.
+        # No part of the value is logged or returned.
+        return False, "fcm_permanent:bad_service_account"
+    try:
         url = ("https://fcm.googleapis.com/v1/projects/"
                f"{sa['project_id']}/messages:send")
         for attempt in (0, 1):
@@ -2767,7 +3182,8 @@ def send_fcm(title, body_text, ann_id=None, topic=None, typ="announcement"):
                     exc.code, fcm_status)
                 retry_after = exc.headers.get("Retry-After") \
                     if exc.headers else None
-                if retry_after and str(retry_after).strip().isdigit():
+                if retry_after and str(retry_after).strip().isdigit() \
+                        and len(str(retry_after).strip()) <= 9:
                     detail += ":retry_after=%d" % int(retry_after)
                 return False, detail
     except Exception as exc:  # never break announce on FCM failure
@@ -2842,11 +3258,19 @@ def _validate_admin_update(raw):
     except ValueError:
         return None, "apkUrl"
     segments = [s for s in parts.path.split("/") if s]
+    # Item 62 rider: no query (a "?x" suffix could point the same
+    # path at different bytes than size/sha were computed for), no
+    # traversal or encoded separators (%2e%2e, %2f, backslash, dot
+    # segments, double slashes) — the URL must be the plain
+    # unguessable path it claims to be.
     if parts.scheme.lower() != "https" \
             or (parts.hostname or "").lower() != ADMIN_UPDATE_HOST \
             or parts.username or parts.password \
             or port not in (None, 443) \
-            or parts.fragment \
+            or parts.fragment or parts.query \
+            or "%" in parts.path or "\\" in parts.path \
+            or "//" in parts.path \
+            or any(s in (".", "..") for s in segments) \
             or not parts.path.lower().endswith(".apk") \
             or not any(_ADMIN_UPDATE_SEGMENT_RE.match(s)
                        for s in segments):
@@ -2883,6 +3307,228 @@ def _admin_update_view(stored):
     return clean
 
 
+
+# ---- bounded admin/bridge lanes (item 63, safe side) ----
+# Admission control BEFORE password check, body read, counter or DB:
+# at most ADMIN_LANE_MAX concurrent admin requests (BRIDGE_LANE_MAX
+# bridge), at most LANE_PER_IP_MAX of them from one IP. Overflow is
+# an immediate 429 + Retry-After. A wrong-password flood therefore
+# parks in at most 8 threads during its spacing delay instead of
+# all 64 (which used to 503 even the correct password), and student
+# traffic/health keep the remaining threads. The lane slot is held
+# for the whole request, including the failure delay — that holding
+# is what bounds the guessing oracle rate; merely capping the
+# sleep would let guesses cycle faster (the item's proven trap).
+_lane_lock = threading.Lock()
+_lane_counts = {"admin": 0, "bridge": 0}
+_lane_ip_counts = {}
+
+
+def _lane_reset():
+    with _lane_lock:
+        _lane_counts.update(admin=0, bridge=0)
+        _lane_ip_counts.clear()
+
+
+def _lane_for_path(path):
+    if path.startswith("/bridge/"):
+        return "bridge"
+    if path.startswith("/admin/") or path in ("/stats", "/announce"):
+        return "admin"
+    return None
+
+
+def _lane_acquire(lane, ip):
+    limit = ADMIN_LANE_MAX if lane == "admin" else BRIDGE_LANE_MAX
+    with _lane_lock:
+        if _lane_counts[lane] >= max(1, limit):
+            return False
+        if _lane_ip_counts.get((lane, ip), 0) >= max(1, LANE_PER_IP_MAX):
+            return False
+        _lane_counts[lane] += 1
+        _lane_ip_counts[(lane, ip)] = \
+            _lane_ip_counts.get((lane, ip), 0) + 1
+        return True
+
+
+def _lane_release(lane, ip):
+    with _lane_lock:
+        _lane_counts[lane] = max(0, _lane_counts[lane] - 1)
+        key = (lane, ip)
+        if _lane_ip_counts.get(key, 0) <= 1:
+            _lane_ip_counts.pop(key, None)
+        else:
+            _lane_ip_counts[key] -= 1
+
+
+def _record_bridge_failure(now=None):
+    """Bridge-auth failure count in the last hour, in its own
+    counter (item 63 separate counters). In-memory: the spacing
+    slot + lane are the bound; the admin counter stays persistent
+    because it drives the owner alert."""
+    now = time.time() if now is None else now
+    with _guard_lock:
+        cut = now - 3600
+        while _bridge_failures and _bridge_failures[0] < cut:
+            _bridge_failures.popleft()
+        _bridge_failures.append(now)
+        return len(_bridge_failures)
+
+
+# ---- admin password verification (hashed storage support) ----
+# Current deployment reality: ADMIN_PASSWORD env holds the plaintext
+# and verification is a constant-time compare (never logged, never
+# stored in state). Hashing it at startup would not change that —
+# the plaintext would still sit in env. The real improvement is
+# ADMIN_PASSWORD_HASH: set it (see README) and remove
+# ADMIN_PASSWORD, and no plaintext exists server-side at all. While
+# BOTH are set, either is accepted so migration cannot lock the
+# owner out; a malformed hash falls back to the plaintext if one is
+# set (and is reported at startup), never to "accept anything".
+# Attempt limits: lane admission + globally-spaced failure delay +
+# persistent failure counter/alert (element 18, item 63).
+_ADMIN_HASH_RE = re.compile(
+    r"^pbkdf2_sha256\$(\d{1,8})\$([A-Za-z0-9+/=]{8,64})"
+    r"\$([A-Za-z0-9+/=]{16,128})$")
+
+
+def _parse_admin_password_hash(value):
+    """(iterations, salt, digest) or None when malformed."""
+    if not isinstance(value, str):
+        return None
+    match = _ADMIN_HASH_RE.match(value.strip())
+    if not match:
+        return None
+    iterations = int(match.group(1))
+    if not 10000 <= iterations <= 2000000:
+        return None
+    try:
+        salt = base64.b64decode(match.group(2), validate=True)
+        digest = base64.b64decode(match.group(3), validate=True)
+    except Exception:
+        return None
+    if len(salt) < 8 or len(digest) != 32:
+        return None
+    return iterations, salt, digest
+
+
+def _hash_admin_password(password, iterations=600000):
+    """Generate an ADMIN_PASSWORD_HASH value (run locally, see
+    README). The password itself is never printed by this helper."""
+    salt = os.urandom(16)
+    digest = hashlib.pbkdf2_hmac(
+        "sha256", password.encode("utf-8"), salt, iterations)
+    return "pbkdf2_sha256$%d$%s$%s" % (
+        iterations,
+        base64.b64encode(salt).decode("ascii"),
+        base64.b64encode(digest).decode("ascii"))
+
+
+def _admin_password_configured():
+    return bool(ADMIN_PASSWORD
+                or _parse_admin_password_hash(ADMIN_PASSWORD_HASH))
+
+
+def _verify_admin_password(given_b):
+    """Constant-time verification against hash and/or plaintext.
+    Both configured forms are always evaluated (no short-circuit
+    timing tell about which form matched)."""
+    hash_ok = False
+    parsed = _parse_admin_password_hash(ADMIN_PASSWORD_HASH)
+    if parsed is not None:
+        iterations, salt, digest = parsed
+        candidate = hashlib.pbkdf2_hmac(
+            "sha256", given_b, salt, iterations)
+        hash_ok = hmac.compare_digest(candidate, digest)
+    plain_ok = False
+    if ADMIN_PASSWORD:
+        plain_ok = hmac.compare_digest(
+            given_b, ADMIN_PASSWORD.encode("utf-8"))
+    return bool(hash_ok or plain_ok)
+
+
+# ---- startup config validation (item 68) ----
+# FATAL = a feature is dead (admin locked, storage unconfigured,
+# push credentials malformed); WARN = degraded/silent-off risk.
+# Log-only first release: the process still starts and serves what
+# it can (public reads, booking-status) instead of restart-looping
+# — but every issue is named in the log and in /admin/health.
+# Secret VALUES never appear: names and presence only.
+def _startup_config_issues():
+    issues = []
+
+    def add(level, code):
+        if (level, code) not in issues:
+            issues.append((level, code))
+
+    for name in _ENV_ISSUES:
+        add("WARN", "env_invalid:" + name)
+    mode = _storage_mode()
+    if mode == "unconfigured":
+        add("FATAL", "storage_unconfigured")
+    elif mode == "file":
+        add("WARN", "file_storage_ephemeral")
+    hash_set = bool(ADMIN_PASSWORD_HASH)
+    hash_ok = _parse_admin_password_hash(ADMIN_PASSWORD_HASH) is not None
+    if hash_set and not hash_ok:
+        add("WARN" if ADMIN_PASSWORD else "FATAL",
+            "admin_password_hash_malformed")
+    if not ADMIN_PASSWORD and not hash_ok:
+        add("FATAL", "admin_password_missing")
+    elif ADMIN_PASSWORD and hash_ok:
+        add("WARN", "admin_password_plaintext_and_hash")
+    raw_sa = os.environ.get("FIREBASE_SERVICE_ACCOUNT_JSON", "").strip()
+    if not raw_sa:
+        add("WARN", "firebase_not_configured")
+    else:
+        try:
+            sa = json.loads(raw_sa)
+            if not isinstance(sa, dict) or not all(
+                    isinstance(sa.get(k), str) and sa.get(k)
+                    for k in ("project_id", "client_email",
+                              "private_key")):
+                raise ValueError("shape")
+        except Exception:
+            add("FATAL", "firebase_service_account_malformed")
+    bridge_flags = (BRIDGE_FORWARD_SUPPORT
+                    or BRIDGE_FORWARD_ANNOUNCEMENTS
+                    or BRIDGE_MERGE_INBOX)
+    if bool(BRIDGE_SECRET) != bool(BRIDGE_PEER_URL):
+        add("WARN", "bridge_partial_config")
+    elif bridge_flags and not _bridge_enabled():
+        add("WARN", "bridge_flags_on_but_disabled")
+    elif BRIDGE_SECRET and BRIDGE_PEER_URL and not bridge_flags:
+        add("WARN", "bridge_direction_flags_unset")
+    return [{"level": level, "code": code}
+            for level, code in issues]
+
+
+def _log_startup_config():
+    for issue in _startup_config_issues():
+        print("config %s %s" % (issue["level"], issue["code"]),
+              file=sys.stderr, flush=True)
+
+
+def _public_announcement(item):
+    """Whitelisted public shape (item 62 V7): id/title/body/at
+    only, absent fields omitted (never null) — status, pushStatus,
+    clientId and any future internal field stay server-side."""
+    return {key: item[key] for key in ("id", "title", "body", "at")
+            if key in item}
+
+
+def _booking_stop_view(value):
+    """Whitelisted kill-switch shape: exactly the three public
+    fields, whatever else state may hold."""
+    if not isinstance(value, dict):
+        return _booking_stop_default()
+    return {"stopped": value.get("stopped") is True,
+            "message": value.get("message") if isinstance(
+                value.get("message"), str) else "",
+            "updatedAt": value.get("updatedAt") if isinstance(
+                value.get("updatedAt"), str) else None}
+
+
 class Handler(BaseHTTPRequestHandler):
     # Bounded socket waits (element 20): a slow-loris client that
     # dribbles headers/body is cut at HTTP_TIMEOUT_S instead of
@@ -2892,9 +3538,41 @@ class Handler(BaseHTTPRequestHandler):
     # Item 33: small JSON replies must not wait on Nagle/delayed-ACK
     # interaction (~41 ms -> ~0.3 ms measured in the audit).
     disable_nagle_algorithm = True
+    _deadline = None
+    _request_started = None
 
     def log_message(self, *args):
         pass
+
+    def setup(self):
+        super().setup()
+        self._request_started = time.time()
+
+    def handle_one_request(self):
+        # Item 63 total deadline starts when header parsing starts,
+        # not after it: a slow-loris header dribble counts against
+        # the same budget as the body (checked in do_GET/do_POST
+        # and enforced chunk-by-chunk in read_json).
+        self._request_started = time.time()
+        self._deadline = None
+        try:
+            self.connection.settimeout(self.timeout)
+        except OSError:
+            pass
+        return super().handle_one_request()
+
+    def _begin_deadline(self, path):
+        limit = (BRIDGE_REQUEST_DEADLINE_S
+                 if path.startswith("/bridge/")
+                 else REQUEST_DEADLINE_S)
+        started = self._request_started or time.time()
+        self._deadline = started + limit
+        return self._deadline
+
+    def _remaining_s(self):
+        if self._deadline is None:
+            return REQUEST_DEADLINE_S
+        return self._deadline - time.time()
 
     def reply(self, code, obj, headers=None):
         # errors="replace": a legacy stored lone surrogate must not
@@ -2904,8 +3582,13 @@ class Handler(BaseHTTPRequestHandler):
             obj, ensure_ascii=False).encode("utf-8", "replace")
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Admin-Password")
+        # Item 62 V4: no CORS at all — every legitimate client is
+        # the Android app (or the peer server), never a browser;
+        # the old Access-Control-Allow-Origin: * let any web page
+        # drive this API from a visitor's browser.
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Referrer-Policy", "no-referrer")
         for name, value in (headers or {}).items():
             self.send_header(name, str(value))
         self.send_header("Content-Length", str(len(body)))
@@ -2931,6 +3614,20 @@ class Handler(BaseHTTPRequestHandler):
             self._json_error = (status, error)
             self.close_connection = True
             return None
+        # Item 62 V4: application/json required (415 otherwise).
+        # Verified legitimate clients: both apps' Server.java and
+        # the bridge sender always send
+        # "application/json; charset=utf-8". Duplicate Content-Type
+        # or Content-Length headers are refused outright — first-
+        # vs-last header disagreement is a smuggling primitive.
+        content_types = self.headers.get_all("Content-Type") or []
+        if len(content_types) != 1:
+            return fail(415, "unsupported_media_type")
+        media = content_types[0].split(";")[0].strip().lower()
+        if media != "application/json":
+            return fail(415, "unsupported_media_type")
+        if len(self.headers.get_all("Content-Length") or []) > 1:
+            return fail(400, "invalid_json")
         if self.headers.get("Transfer-Encoding"):
             # Chunked bodies are not decoded here; refusing beats
             # reading zero bytes and acting on {} defaults.
@@ -2948,16 +3645,45 @@ class Handler(BaseHTTPRequestHandler):
             return fail(413, "payload_too_large")
         if length == 0:
             return fail(400, "invalid_json")
+        # Item 63: read in chunks against the TOTAL request
+        # deadline, resetting the socket timeout to the remaining
+        # budget each chunk — a dribbled body cannot stretch the
+        # per-recv timeout indefinitely.
+        chunks = []
+        got = 0
         try:
-            raw = self.rfile.read(length)
+            while got < length:
+                remaining = self._remaining_s()
+                if remaining <= 0:
+                    return fail(408, "request_timeout")
+                try:
+                    self.connection.settimeout(
+                        min(self.timeout, HTTP_TIMEOUT_S, remaining))
+                except OSError:
+                    pass
+                chunk = self.rfile.read1(min(8192, length - got))
+                if not chunk:
+                    return fail(400, "invalid_json")
+                chunks.append(chunk)
+                got += len(chunk)
         except Exception:
+            if self._remaining_s() <= 0:
+                return fail(408, "request_timeout")
             return fail(400, "invalid_json")
-        if len(raw) < length:
-            return fail(400, "invalid_json")
+        raw = b"".join(chunks)
         def reject_constant(_value):
             raise ValueError("non-JSON constant")
+        def no_duplicate_keys(pairs):
+            obj = {}
+            for key, value in pairs:
+                if key in obj:
+                    raise ValueError("duplicate key")
+                obj[key] = value
+            return obj
         try:
-            parsed = json.loads(raw, parse_constant=reject_constant)
+            parsed = json.loads(
+                raw, parse_constant=reject_constant,
+                object_pairs_hook=no_duplicate_keys)
         except Exception:
             return fail(400, "invalid_json")
         if not isinstance(parsed, dict):
@@ -3004,21 +3730,29 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             return self.client_address[0]
 
-    def admin_ok(self):
-        given = self.headers.get("X-Admin-Password", "")
-        if not ADMIN_PASSWORD:
+    def admin_ok(self, given_b=None):
+        """given_b: password bytes already recovered by the caller
+        (JSON body password, UTF-8 encoded). None = read the
+        X-Admin-Password header: its bytes arrive latin-1-decoded,
+        so re-encoding that way recovers the exact bytes sent
+        (UTF-8 for a non-ASCII password); compare_digest on str
+        raises TypeError for non-ASCII (used to surface as 500)."""
+        if given_b is None:
+            headers = self.headers.get_all("X-Admin-Password") or []
+            if len(headers) > 1:
+                return False  # duplicate credential header: refuse
+            given = headers[0] if headers else ""
+            if not given:
+                return False
+            try:
+                given_b = given.encode("latin-1")
+            except UnicodeEncodeError:
+                given_b = given.encode("utf-8", "ignore")
+        if not given_b or not _admin_password_configured():
             return False
-        # Header bytes arrive decoded as latin-1; re-encoding that way
-        # recovers the exact bytes the client sent (UTF-8 for a
-        # non-ASCII password). compare_digest on str raises TypeError
-        # for non-ASCII, which used to surface as a 500.
-        try:
-            given_b = given.encode("latin-1")
-        except UnicodeEncodeError:
-            given_b = given.encode("utf-8", "ignore")
-        return hmac.compare_digest(given_b, ADMIN_PASSWORD.encode("utf-8"))
+        return _verify_admin_password(given_b)
 
-    def admin_guard(self):
+    def admin_guard(self, given_b=None):
         """True if the admin password is correct; otherwise replies
         401 after a fixed delay and returns False (element 18).
 
@@ -3032,7 +3766,7 @@ class Handler(BaseHTTPRequestHandler):
         its globally-spaced fixed delay. Failures are logged (never
         the password) so guessing is visible in Render logs."""
         ip = self.client_ip()
-        if self.admin_ok():
+        if self.admin_ok(given_b):
             with _guard_lock:
                 _admin_failures.pop(ip, None)
             return True
@@ -3061,16 +3795,37 @@ class Handler(BaseHTTPRequestHandler):
                 release=lambda claim=alert_claim:
                 _release_admin_alert_claim(claim))
         if delay > 0:
-            time.sleep(delay)
+            # Bounded by the total request deadline (item 63).
+            time.sleep(min(delay, max(0.0, self._remaining_s())))
+        self.close_connection = True
         self.reply(401, {"error": "unauthorized"})
         return False
 
     def do_OPTIONS(self):
-        self.reply(204, {})
+        # No CORS (item 62): a browser preflight gets no
+        # Access-Control-* grant and will not proceed; the app
+        # never sends OPTIONS.
+        self.reply(204, {}, {"Allow": "GET, POST, OPTIONS"})
 
-    def do_GET(self):
+    def _dispatch(self, handler):
+        """Lane admission + total deadline + error mapping shared
+        by GET/POST (items 62/63). Lane overflow: 429 before any
+        password check, counter or DB touch, body unread so the
+        connection closes."""
+        path = urllib.parse.urlparse(self.path).path
+        self._begin_deadline(path)
+        lane = _lane_for_path(path)
+        ip = self.client_ip()
+        if lane is not None and not _lane_acquire(lane, ip):
+            self.close_connection = True
+            return self.reply(429, {"error": "rate_limited"},
+                              {"Retry-After": 1})
         try:
-            self._do_get()
+            if self._remaining_s() <= 0 and path not in (
+                    "/", "/health"):
+                self.close_connection = True
+                return self.reply(408, {"error": "request_timeout"})
+            handler()
         except DbUnavailable:
             self.reply(503, {"error": "db_unavailable"})
         except Exception as exc:
@@ -3080,16 +3835,15 @@ class Handler(BaseHTTPRequestHandler):
             print("handler error:", type(exc).__name__,
                   file=sys.stderr, flush=True)
             self.reply(500, {"error": "internal"})
+        finally:
+            if lane is not None:
+                _lane_release(lane, ip)
+
+    def do_GET(self):
+        self._dispatch(self._do_get)
 
     def do_POST(self):
-        try:
-            self._do_post()
-        except DbUnavailable:
-            self.reply(503, {"error": "db_unavailable"})
-        except Exception as exc:
-            print("handler error:", type(exc).__name__,
-                  file=sys.stderr, flush=True)
-            self.reply(500, {"error": "internal"})
+        self._dispatch(self._do_post)
 
     def _do_get(self):
         path = urllib.parse.urlparse(self.path).path
@@ -3104,6 +3858,16 @@ class Handler(BaseHTTPRequestHandler):
             if _storage_mode() == "unconfigured":
                 return self.reply(503, {"ok": False,
                                         "service": "university-meals"})
+            if _storage_mode() == "db" and not _db_ever_ok:
+                # Item 68: DB configured but never succeeded since
+                # boot = misconfiguration (wrong DATABASE_URL),
+                # not a transient outage: 503 until the first
+                # committed operation. After that first success a
+                # later outage stays 200 (no Render restart loop).
+                # Deploy note: confirm Render's health-check path
+                # really is /health before relying on this signal.
+                return self.reply(503, {"ok": False,
+                                        "service": "university-meals"})
             return self.reply(200, {"ok": True,
                                     "service": "university-meals"})
         if path == "/admin/health":
@@ -3115,34 +3879,49 @@ class Handler(BaseHTTPRequestHandler):
                 "ok": _storage_mode() != "unconfigured",
                 "storage": _storage_mode(),
                 "dbOk": _db_status["ok"],
+                "dbEverOk": _db_ever_ok,
                 "dbError": _db_status.get("error"),
+                "adminConfigured": _admin_password_configured(),
+                "configIssues": _startup_config_issues(),
                 "fcm": bool(os.environ.get(
                     "FIREBASE_SERVICE_ACCOUNT_JSON"))})
-        if path in ("/announcements", "/banner") and not _ip_allow(
+        if path in ("/announcements", "/banner",
+                    "/booking-status") and not _ip_allow(
                 "public_get", self.client_ip(), PUBLIC_GET_PER_IP_MIN, 60):
             # App treats a failed fetch as "keep cached copy", so a 429
             # here never breaks the UI. /health stays exempt (Render).
             return self.reply(429, {"error": "rate_limited"},
                               {"Retry-After": 60})
         if path == "/announcements":
-            items = [a for a in load_section(
+            items = [_public_announcement(a) for a in load_section(
                         "announcements", PUBLIC_SECTION_CACHE_S)
                      if isinstance(a, dict)
                      and a.get("status") == "sent"][-20:][::-1]
             return self.reply(200, {"announcements": items})
+        if path == "/booking-status":
+            # Kill-switch, public half: exactly the three
+            # whitelisted fields. Short cache (5 s) + write
+            # invalidation, so a stop lands quickly; per-server
+            # state (wajabati has its own flag, never bridged).
+            return self.reply(200, _booking_stop_view(
+                load_section("bookingStop", 5)))
         if path == "/admin/announcements":
             if not self.admin_guard():
                 return
-            items = load_section(
-                "announcements", ADMIN_SECTION_CACHE_S)[::-1]
+            stored = load_section(
+                "announcements", ADMIN_SECTION_CACHE_S)
+            items = stored[::-1] if isinstance(stored, list) else []
             return self.reply(200, {"announcements": items})
         if path == "/banner":
             wilaya = urllib.parse.parse_qs(
                 urllib.parse.urlparse(self.path).query).get("wilaya", [""])[0]
             b = load_section("banner", PUBLIC_SECTION_CACHE_S) or {}
-            target = str(b.get("wilaya", "") or "")
-            show = bool(b.get("on") and b.get("text")
-                        and (not target or target == str(wilaya)))
+            if not isinstance(b, dict):
+                b = {}
+            target = _clean_wilaya(b.get("wilaya", ""))
+            show = bool(b.get("on") is True and b.get("text")
+                        and (not target
+                             or target == _clean_wilaya(wilaya)))
             return self.reply(200, {"banner": b if show else
                                     {"on": False, "text": "", "wilaya": target,
                                      "id": b.get("id", 0)}})
@@ -3170,6 +3949,8 @@ class Handler(BaseHTTPRequestHandler):
             # written by the other instance during a deploy overlap.
             # Only the support section crosses the wire (element 20).
             messages = load_section("supportMessages")
+            if not isinstance(messages, list):
+                messages = []
             # Newest activity first; the thread hash never leaves the
             # server (canReply is all the admin UI needs). Element 15
             # pagination: ?limit=&offset= with a count cap AND an
@@ -3358,17 +4139,18 @@ class Handler(BaseHTTPRequestHandler):
         gating, then the body under its own bounded limit — a
         legitimate full-thread snapshot exceeds 64 KB and used to
         stop mirroring silently."""
-        given = self.headers.get("X-Bridge-Secret", "")
+        secret_headers = self.headers.get_all(
+            "X-Bridge-Secret") or []
+        given = secret_headers[0] if len(secret_headers) == 1 else ""
         if not _bridge_secret_ok(given):
             _ip_record("bridge_auth_fail", self.client_ip())
             delay = _bridge_auth_failure_delay()
             print("bridge auth failure ip=%s count=%d" % (
-                self.client_ip(),
-                _ip_count("bridge_auth_fail", self.client_ip(),
-                          3600)),
+                self.client_ip(), _record_bridge_failure()),
                 file=sys.stderr, flush=True)
             if delay > 0:
-                time.sleep(delay)
+                time.sleep(min(delay,
+                               max(0.0, self._remaining_s())))
             self.close_connection = True
             return self.reply(401, {"error": "unauthorized"})
         if not _bridge_receive_allowed(path):
@@ -3410,6 +4192,10 @@ class Handler(BaseHTTPRequestHandler):
             if len(text) > SUPPORT_REPLY_MAX:
                 return self.reply(400, {"error": "text_too_long"})
             reply_id = reply.get("id")
+            if reply_id is not None and reply_id != "" and not (
+                    isinstance(reply_id, str)
+                    and INSTALL_ID_RE.match(reply_id)):
+                return self.reply(400, {"error": "bad_reply_id"})
             at_iso, _ts = _clamp_bridge_ts(reply.get("at"),
                                           time.time())
             clean_reply = {
@@ -3430,7 +4216,9 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(root_id, str) \
                     or not INSTALL_ID_RE.match(root_id):
                 return self.reply(400, {"error": "root_required"})
-            want = body.get("read", True) is not False
+            if "read" in body and not isinstance(body["read"], bool):
+                return self.reply(400, {"error": "bad_read"})
+            want = body.get("read", True) is True
             def _mut(data):
                 if _bridge_tombstoned(data, root_id):
                     return False, False
@@ -3484,7 +4272,11 @@ class Handler(BaseHTTPRequestHandler):
                     "nextAttemptAt": now_iso()}
             if status_in == "scheduled":
                 when = parse_send_at(ann.get("sendAt"))
-                if when is None:
+                # Item 62 rider: same sendAt horizon as a direct
+                # announce — a bridged item scheduled years out
+                # (or with a poisoned timestamp) is refused whole.
+                if when is None or when.timestamp() \
+                        > time.time() + MAX_SEND_AT_AHEAD_S:
                     return self.reply(
                         400, {"error": "bad_announcement"})
                 item["sendAt"] = when.isoformat()
@@ -3533,10 +4325,84 @@ class Handler(BaseHTTPRequestHandler):
         path = urllib.parse.urlparse(self.path).path
         if path.startswith("/bridge/"):
             return self._do_bridge_post(path)
+        if path == "/admin/booking-stop":
+            # Kill-switch, admin half: password in the JSON body
+            # {password, stopped, message} (header also accepted).
+            # The lane bounds this before the body is read; a wrong
+            # password goes through the exact same spaced-delay +
+            # persistent counter as every admin route — no bypass.
+            body = self.read_json()
+            if body is None:
+                status, error = self._json_error
+                return self.reply(status, {"error": error})
+            raw_password = body.get("password")
+            given_b = raw_password.encode("utf-8") \
+                if isinstance(raw_password, str) and raw_password \
+                else None
+            if not self.admin_guard(given_b):
+                return
+            if not isinstance(body.get("stopped"), bool):
+                return self.reply(400, {"error": "bad_stopped"})
+            message = body.get("message", "")
+            if not isinstance(message, str):
+                return self.reply(400, {"error": "bad_message"})
+            message = _clean_support_text(message)[:300]
+            stop = {"stopped": body["stopped"], "message": message,
+                    "updatedAt": now_iso()}
+
+            def mutate_stop(data):
+                data["bookingStop"] = dict(stop)
+                return dict(stop), True
+
+            return self.reply(200, dict(
+                {"ok": True}, **transact(mutate_stop)))
+        if _lane_for_path(path) == "admin":
+            # Item 63: authenticate BEFORE reading the body — a
+            # wrong-password flood no longer makes the server read
+            # and parse a body per guess (the branch-level guard
+            # below then re-checks the correct password, a no-op).
+            if not self.admin_guard():
+                return
         body = self.read_json()
         if body is None:
             status, error = self._json_error
             return self.reply(status, {"error": error})
+        if path == "/delete-my-data":
+            # Delete-my-data: installId is the only credential
+            # (it is a random per-install secret the app holds).
+            # Deletes the install record + its booking-health rows
+            # (stored under the install hash). Support messages
+            # carry NO installId by design and cannot be linked —
+            # the response says so honestly instead of pretending.
+            # Idempotent; rate-limited per IP (shared NAT sized).
+            install_id = body.get("installId")
+            if not isinstance(install_id, str) \
+                    or not INSTALL_ID_RE.match(install_id):
+                return self.reply(400, {"error": "bad_install_id"})
+            if not _ip_allow("delete_my_data", self.client_ip(),
+                             DELETE_MY_DATA_PER_IP_HOUR, 3600):
+                return self.reply(429, {"error": "rate_limited"},
+                                  {"Retry-After": 3600})
+            ihash = _install_hash(install_id)
+
+            def mutate_delete(data):
+                existed = data["installs"].pop(install_id, None)
+                before = len(data["bookingHealth"])
+                data["bookingHealth"] = [
+                    h for h in data["bookingHealth"]
+                    if not (isinstance(h, dict)
+                            and h.get("install") == ihash)]
+                rows = before - len(data["bookingHealth"])
+                return (bool(existed), rows), bool(existed or rows)
+
+            deleted_install, deleted_rows = transact(
+                mutate_delete, allow_shrink=True)
+            _forget_installs([install_id])
+            return self.reply(200, {
+                "ok": True,
+                "deletedInstall": deleted_install,
+                "deletedBookingHealthRows": deleted_rows,
+                "supportMessages": "not_linked_to_install"})
         if path in ("/register", "/ping"):
             install_id = str(body.get("installId", ""))
             if not INSTALL_ID_RE.match(install_id):
@@ -3549,13 +4415,16 @@ class Handler(BaseHTTPRequestHandler):
             now = time.time()
             ts_iso = datetime.fromtimestamp(now, timezone.utc).isoformat()
             updates = {}
-            if body.get("version"):
-                updates["version"] = str(body["version"])[:20]
-            wilaya = str(body.get("wilaya", "")).strip()
-            if wilaya.isdigit() and 1 <= int(wilaya) <= 58:
+            if isinstance(body.get("version"), (str, int)) \
+                    and not isinstance(body.get("version"), bool) \
+                    and str(body["version"]).strip():
+                updates["version"] = str(body["version"]).strip()[:20]
+            wilaya = _clean_wilaya(body.get("wilaya", ""))
+            if wilaya:
                 updates["wilaya"] = wilaya
-            if body.get("residence"):
-                updates["residence"] = str(
+            if isinstance(body.get("residence"), str) \
+                    and body["residence"].strip():
+                updates["residence"] = _strip_surrogates(
                     body["residence"]).strip()[:120]
             # App tag: only an explicit known value updates the
             # record (wajabati sends app="wajabati" on every
@@ -3739,15 +4608,16 @@ class Handler(BaseHTTPRequestHandler):
             now = time.time()
             row_at = datetime.fromtimestamp(
                 now, timezone.utc).isoformat()
-            wilaya = str(body.get("wilaya", "")).strip()
             row = {
                 "at": row_at, "outcome": outcome,
                 "booked": _safe_int(body.get("booked"), 0, 99),
                 "gaps": _safe_int(body.get("gaps"), 0, 99),
                 "error": error,
-                "wilaya": wilaya if (wilaya.isdigit()
-                                     and 1 <= int(wilaya) <= 58) else "",
-                "version": str(body.get("version", ""))[:20]}
+                "wilaya": _clean_wilaya(body.get("wilaya", "")),
+                "version": str(body.get("version", ""))[:20]
+                if isinstance(body.get("version"), (str, int))
+                and not isinstance(body.get("version"), bool)
+                else ""}
 
             result = None
             if _storage_mode() == "db":
@@ -3795,18 +4665,20 @@ class Handler(BaseHTTPRequestHandler):
                     or not isinstance(body.get("wilaya"), (str, int)) \
                     or isinstance(body.get("wilaya"), bool):
                 return self.reply(400, {"error": "bad_banner"})
-            text = body["text"].strip()[:300]
+            text = _strip_surrogates(body["text"]).strip()[:300]
             on = body["on"] and bool(text)
-            raw_w = str(body["wilaya"])
-            raw_w = raw_w.translate(str.maketrans("٠١٢٣٤٥٦٧٨٩", "0123456789"))
-            digits = "".join(c for c in raw_w if c.isdigit())[:2]
-            # Element 22: an invalid wilaya (0, 59-99) used to be
-            # stored and silently targeted nobody; reject it. The
+            # Element 22 + item 62: an invalid wilaya (0, 59-99,
+            # "²", a thousand digits, embedded junk) is rejected,
+            # never stored targeting nobody and never a 500. The
             # canonical form drops a leading zero so "05" matches
-            # the "5" students report.
-            if digits and not (1 <= int(digits) <= 58):
-                return self.reply(400, {"error": "bad_wilaya"})
-            wilaya = str(int(digits)) if digits else ""
+            # the "5" students report; "" means every wilaya.
+            raw_w = body["wilaya"]
+            if isinstance(raw_w, str) and not raw_w.strip():
+                wilaya = ""
+            else:
+                wilaya = _clean_wilaya(raw_w)
+                if not wilaya:
+                    return self.reply(400, {"error": "bad_wilaya"})
             banner_id = int(time.time() * 1000)
             def mutate(data):
                 data["banner"] = {"on": on, "text": text,
@@ -3847,8 +4719,12 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/announce":
             if not self.admin_guard():
                 return
-            title = str(body.get("title", "")).strip()[:120]
-            text = str(body.get("body", "")).strip()[:1000]
+            if not isinstance(body.get("title"), str) \
+                    or not isinstance(body.get("body"), str):
+                return self.reply(
+                    400, {"error": "title_and_body_required"})
+            title = _strip_surrogates(body["title"]).strip()[:120]
+            text = _strip_surrogates(body["body"]).strip()[:1000]
             if not title or not text:
                 return self.reply(400, {"error": "title_and_body_required"})
             # Item 41/51: byte budget at creation, explicit refusal.
@@ -3857,9 +4733,12 @@ class Handler(BaseHTTPRequestHandler):
             wire = fcm_payload_bytes(
                 title, text, int(time.time() * 1000))
             if wire > FCM_TOPIC_MAX_BYTES:
+                # Item 56: honest refusal — nothing was stored,
+                # nothing will appear in-app or be bridged.
                 return self.reply(400, {
                     "error": "announcement_too_large",
-                    "bytes": wire, "limit": FCM_TOPIC_MAX_BYTES})
+                    "bytes": wire, "limit": FCM_TOPIC_MAX_BYTES,
+                    "stored": False, "pushStatus": "not_stored"})
             # A present-but-unparseable sendAt used to fall through to
             # an immediate send; reject it instead. A valid past time
             # stays an immediate send (admin clock skew / "send now"),
@@ -3941,18 +4820,27 @@ class Handler(BaseHTTPRequestHandler):
             _wake_scheduler()
             if not duplicate:
                 _bridge_forward_announcement(stored_item)
+            # Item 56: pushStatus is explicit at the top level so
+            # the client can show "sending/failed" truthfully
+            # instead of claiming "sent" before FCM accepts. It
+            # mirrors the stored item (a duplicate retry reports
+            # the original's real status, e.g. already sent).
+            push_status = stored_item.get("pushStatus", "pending")
             if scheduled:
                 return self.reply(200, {"ok": True, "scheduled": True,
                                         "duplicate": duplicate,
-                                        "fcmSent": False,
+                                        "fcmSent": push_status == "sent",
+                                        "pushStatus": push_status,
                                         "detail": "scheduled",
                                         "announcement": stored_item})
             # Queued, not yet pushed: the reply never waits on FCM
-            # (element 20); pushStatus in the admin list shows the
-            # outcome, and failures retry automatically.
+            # (element 20); pushStatus shows the outcome and
+            # failures retry automatically.
             return self.reply(200, {"ok": True, "scheduled": False,
                                     "duplicate": duplicate,
-                                    "fcmSent": False, "detail": "queued",
+                                    "fcmSent": push_status == "sent",
+                                    "pushStatus": push_status,
+                                    "detail": "queued",
                                     "announcement": stored_item})
         if path == "/support":
             # Student support message (element 10). Identity is opt-in
@@ -4086,13 +4974,21 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(400, {"error": "text_required"})
             if len(text) > SUPPORT_REPLY_MAX:
                 return self.reply(400, {"error": "text_too_long"})
-            reply_id = str(body.get("replyId", ""))
+            raw_reply_id = body.get("replyId")
+            if raw_reply_id is not None and raw_reply_id != "" and not (
+                    isinstance(raw_reply_id, str)
+                    and INSTALL_ID_RE.match(raw_reply_id)):
+                return self.reply(400, {"error": "bad_reply_id"})
+            reply_id = raw_reply_id if isinstance(
+                raw_reply_id, str) else ""
             reply = {"id": reply_id if INSTALL_ID_RE.match(reply_id)
                      else uuid.uuid4().hex,
                      "from": "admin", "text": text, "at": now_iso()}
             _target = str(body.get("id", ""))
             _bridge_root = None
-            for _m in load_section("supportMessages"):
+            _stored_msgs = load_section("supportMessages")
+            for _m in _stored_msgs if isinstance(
+                    _stored_msgs, list) else []:
                 if isinstance(_m, dict) and str(_m.get("id")) == _target:
                     _bridge_root = _m.get("bridgeRootId")
                     break
@@ -4129,7 +5025,9 @@ class Handler(BaseHTTPRequestHandler):
             if not app_ok:
                 return self.reply(400, {"error": "bad_app"})
             target = str(body.get("id", ""))
-            want_read = body.get("read", True) is not False
+            if "read" in body and not isinstance(body["read"], bool):
+                return self.reply(400, {"error": "bad_read"})
+            want_read = body.get("read", True) is True
 
             def mutate(data):
                 for m in data["supportMessages"]:
@@ -4278,12 +5176,11 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
 
 
 if __name__ == "__main__":
-    if _storage_mode() == "unconfigured":
-        print("ERROR: DATABASE_URL is not set and ALLOW_FILE_STORAGE "
-              "is not enabled; refusing storage (503) instead of "
-              "writing to an ephemeral file.", file=sys.stderr,
-              flush=True)
-    else:
+    # Item 68: named FATAL/WARN config report at startup (names
+    # and presence only, never secret values), then serve what we
+    # can — a config error must be loud, not a restart loop.
+    port = _env_int("PORT", 10000, 1, 65535)
+    _log_startup_config()
+    if _storage_mode() != "unconfigured":
         threading.Thread(target=_scheduler_loop, daemon=True).start()
-    port = int(os.environ.get("PORT", "10000"))
     BoundedThreadingHTTPServer(("0.0.0.0", port), Handler).serve_forever()
