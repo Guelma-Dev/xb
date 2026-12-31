@@ -33,9 +33,16 @@ storage was explicitly allowed for local dev.
 Privacy: stats store only a random anonymous installId, app version, wilaya
 code, residence name and timestamps — never a name, matricule or password.
 The one exception is a support message the student sends on purpose: its
-text, plus name/matricule ONLY if the student explicitly chose to attach
-them (anonymous is the client default); no installId is accepted or stored
-with it, so an anonymous message cannot be linked to an install record.
+text, plus name/matricule/wilaya/residence attached from the signed-in
+account (2.8.13: identified pre-selected with the exact fields shown;
+2.8.14: identity is stored either way — the anonymous option only
+hides it in the admin list, this server withholds it from the inbox
+payload, and the admin alone reveals it via the guarded
+/admin/support/reveal, which audit-logs the reveal, when there is
+abuse or need; the support screen states this before sending;
+admin-only, never public, never the password); no installId is
+accepted or stored with it, so a support message cannot be linked
+to an install record.
 Replies (element 13) ride on a random per-conversation secret the app
 generates and keeps on the phone: only its SHA-256 hash is stored here,
 the hash is never returned to the admin inbox, and whoever presents the
@@ -232,7 +239,11 @@ INSTALL_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
 # the original app, which is also what every pre-existing record
 # and old client means.
 DEFAULT_APP = "university-meals"
-KNOWN_APPS = frozenset((DEFAULT_APP, "wajabati"))
+# Item 103: the app THIS server serves directly. Direct
+# /support and /register are stamped with it; the sister app's
+# badge arrives only through the authenticated bridge.
+OWN_APP = "university-meals"
+KNOWN_APPS = frozenset(("university-meals", "wajabati"))
 
 
 def _clean_app(value):
@@ -240,6 +251,21 @@ def _clean_app(value):
     if isinstance(value, str) and value.strip() in KNOWN_APPS:
         return value.strip()
     return None
+
+
+def _support_record_app(record):
+    """Item 103: the app a support conversation may be BADGED as.
+    Only the authenticated bridge mirror (source="wajabati") earns
+    the wajabati badge; a direct /support body claim never does —
+    the direct path stamps this server's own app (OWN_APP), and a
+    legacy stored claim without the bridge source reads as this
+    server's own app, so impersonated rows leave the wajabati
+    inbox/unread/bulk-delete scope. On the wajabati server itself
+    OWN_APP is wajabati, so its direct students keep their badge."""
+    if isinstance(record, dict) \
+            and record.get("source") == "wajabati":
+        return "wajabati"
+    return OWN_APP
 
 
 def _record_app(record):
@@ -320,8 +346,26 @@ REPORT_DEDUPE_S = _env_int("REPORT_DEDUPE_S", 600, 0, 86400)
 ALERT_DISTINCT_FAILS = _env_int("ALERT_DISTINCT_FAILS", 3, 1, 10000)
 ALERT_COOLDOWN_S = 3600
 ACTIVE_DAYS = 30           # identified reporter must have pinged within this
+# Item 98 (health poisoning): retention is partitioned — identified
+# rows keep their own 2000-row window and anonymous rows a separate
+# 200, so an anon flood can never evict real students' rows (the old
+# shared health[-2000:] with a 3000/h anon allowance let ONE IP wipe
+# the whole window in an hour). Headline stats count identified
+# rows only. Alerts are two-tier: established installs (first seen
+# at least a day ago) alert at ALERT_DISTINCT_FAILS; brand-new
+# installs — mintable at 1000/h/IP — need a much larger distinct
+# count and have their OWN cooldown, so a manufactured surge can
+# neither fire the real alert cheaply nor consume its cooldown and
+# mute a genuine failure an hour later.
+HEALTH_IDENTIFIED_MAX = _env_int(
+    "HEALTH_IDENTIFIED_MAX", 2000, 10, 100000)
+HEALTH_ANON_MAX = _env_int("HEALTH_ANON_MAX", 200, 0, 100000)
+ESTABLISHED_INSTALL_AGE_S = _env_int(
+    "ESTABLISHED_INSTALL_AGE_S", 86400, 0, 2592000)
+ALERT_NEW_DISTINCT_FAILS = _env_int(
+    "ALERT_NEW_DISTINCT_FAILS", 10, 1, 10000)
 ANON_REPORTS_PER_IP_HOUR = _env_int(
-    "ANON_REPORTS_PER_IP_HOUR", 3000, 0, 1000000)
+    "ANON_REPORTS_PER_IP_HOUR", 300, 0, 1000000)
 PUBLIC_POST_PER_IP_MIN = _env_int(
     "PUBLIC_POST_PER_IP_MIN", 3000, 1, 1000000)
 PUBLIC_GET_PER_IP_MIN = _env_int(
@@ -427,6 +471,14 @@ DB_CONNECT_TIMEOUT_S = _env_int("DB_CONNECT_TIMEOUT_S", 5, 1, 60)
 DB_STATEMENT_TIMEOUT_MS = _env_int(
     "DB_STATEMENT_TIMEOUT_MS", 5000, 100, 120000)
 DB_LOCK_TIMEOUT_MS = _env_int("DB_LOCK_TIMEOUT_MS", 1500, 50, 60000)
+# Item 109: statement/lock timeouts bound a RUNNING statement, not a
+# holder idle BETWEEN statements inside a transaction. A silently
+# dead connection between SELECT ... FOR UPDATE on the state row and
+# the UPDATE would hold the global row lock without bound (every
+# write 503s, reads keep working, no self-heal). The idle-in-
+# transaction timeout makes Postgres kill that session instead.
+DB_IDLE_IN_TXN_TIMEOUT_MS = _env_int(
+    "DB_IDLE_IN_TXN_TIMEOUT_MS", 15000, 1000, 300000)
 # Item 66: lock_timeout must fire BEFORE statement_timeout, or row
 # contention surfaces as 57014 (not retried) instead of 55P03
 # (retried). A misconfigured pair is clamped and reported, never
@@ -569,7 +621,8 @@ def ensure(data):
             for key in bad:
                 del data["installs"][key]
     for section in ("announcements", "bookingHealth",
-                    "supportMessages", "bridgeTombstones"):
+                    "supportMessages", "bridgeTombstones",
+                    "bridgeOutbox", "supportRevealLog"):
         value = data.get(section)
         if not isinstance(value, list):
             if section in data:
@@ -625,7 +678,8 @@ def ensure(data):
             _ensure_repair(data, "bookingStop_fields", "shape")
             data["bookingStop"] = clean_stop
     for stamp in ("lastAdminAlertAt", "lastNewInstallAlertAt",
-                  "lastSupportAlertAt", "lastPruneAt"):
+                  "lastSupportAlertAt", "lastPruneAt",
+                  "lastBookingNewAlertAt"):
         if stamp not in data:
             data[stamp] = 0
         elif _safe_float(data.get(stamp), None) is None:
@@ -638,6 +692,12 @@ def ensure(data):
             _ensure_repair(data, "adminUpdate",
                            type(data.get("adminUpdate")).__name__)
         data["adminUpdate"] = None
+    state_id = data.get("_stateId")
+    if state_id is not None and not (
+            isinstance(state_id, str)
+            and _STATE_ID_RE.match(state_id)):
+        _ensure_repair(data, "_stateId", type(state_id).__name__)
+        data.pop("_stateId", None)
     version = data.get("_stateVersion")
     if isinstance(version, bool) or not isinstance(version, int) \
             or version < 0:
@@ -656,6 +716,56 @@ _db_ready = False
 # loop). Set only by a committed DB operation / probe.
 _db_ever_ok = False
 _db_status = {"ok": None, "at": 0.0, "error": None}
+# Item 106: state-identity stamp. A VALID DATABASE_URL pointing at
+# the wrong/empty database used to boot green as a "first deploy"
+# and diverge writes from the real state. The state blob carries a
+# random _stateId; EXPECTED_STATE_ID (per service, DIFFERENT on the
+# two servers) pins which database this deployment may touch.
+# Fail-safe adoption so current production cannot break on deploy:
+# with EXPECTED_STATE_ID unset the first write stamps a fresh id
+# (read it back from GET /admin/health -> stateId, then set
+# EXPECTED_STATE_ID to it on Render and redeploy). Once set, a
+# mismatched stamp refuses every read/write (wrong_database), and
+# an UNSTAMPED database is refused too unless the one-time
+# ALLOW_STATE_ADOPTION=1 is set for that deploy (then remove it).
+EXPECTED_STATE_ID = os.environ.get("EXPECTED_STATE_ID", "").strip()
+ALLOW_STATE_ADOPTION = _env_bool("ALLOW_STATE_ADOPTION")
+_STATE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
+
+
+def _expected_state_id():
+    return EXPECTED_STATE_ID if _STATE_ID_RE.match(
+        EXPECTED_STATE_ID or "") else ""
+
+
+def _state_stamp_needed(data):
+    """Item 106 identity gate. Returns the _stateId to stamp, or
+    None when the stored stamp already satisfies the pin. Raises
+    DbUnavailable("wrong_database"[_unstamped]) on mismatch."""
+    stored = data.get("_stateId") if isinstance(data, dict) else None
+    if not (isinstance(stored, str) and _STATE_ID_RE.match(stored)):
+        stored = None
+    expected = _expected_state_id()
+    if stored is not None:
+        if expected and stored != expected:
+            raise DbUnavailable("wrong_database")
+        return None
+    if expected and not ALLOW_STATE_ADOPTION:
+        raise DbUnavailable("wrong_database_unstamped")
+    return expected or uuid.uuid4().hex
+
+
+def _check_state_identity(data):
+    """Read-path identity gate (no stamping on reads)."""
+    stored = data.get("_stateId") if isinstance(data, dict) else None
+    expected = _expected_state_id()
+    if not expected:
+        return
+    if not (isinstance(stored, str) and _STATE_ID_RE.match(stored)):
+        if not ALLOW_STATE_ADOPTION:
+            raise DbUnavailable("wrong_database_unstamped")
+    elif stored != expected:
+        raise DbUnavailable("wrong_database")
 _scheduler_wake = threading.Event()
 
 
@@ -732,8 +842,10 @@ def _connect(timeout=None):
     whenever TCP gives up."""
     import psycopg
     timeout = DB_CONNECT_TIMEOUT_S if timeout is None else timeout
-    options = "-c statement_timeout=%d -c lock_timeout=%d" % (
-        DB_STATEMENT_TIMEOUT_MS, DB_LOCK_TIMEOUT_MS)
+    options = ("-c statement_timeout=%d -c lock_timeout=%d "
+               "-c idle_in_transaction_session_timeout=%d" % (
+                   DB_STATEMENT_TIMEOUT_MS, DB_LOCK_TIMEOUT_MS,
+                   DB_IDLE_IN_TXN_TIMEOUT_MS))
     host = urllib.parse.urlparse(DATABASE_URL).hostname
     if not host or "neon.tech" not in host:
         return psycopg.connect(DATABASE_URL, connect_timeout=timeout,
@@ -819,7 +931,7 @@ def _is_transient_db_error(exc, phase):
         if sqlstate == "08P01":
             return False
         return (sqlstate[:2] == "08"
-                or sqlstate in ("40001", "40P01", "55P03",
+                or sqlstate in ("40001", "40P01", "55P03", "25P03",
                                 "57P01", "57P02", "57P03",
                                 "53300", "53400"))
     if phase in ("connect", "commit"):
@@ -1026,11 +1138,14 @@ def load():
                 return ensure({})
             if not isinstance(row[0], dict):
                 raise DbUnavailable("state_row_corrupt")
-            return ensure(row[0])
+            data = ensure(row[0])
+            _check_state_identity(data)
+            return data
         data = _db_retry(work)
         _cache_put(data)
         return data
     data = _read_state_file()
+    _check_state_identity(data)
     _cache_put(data)
     return data
 
@@ -1087,13 +1202,16 @@ def load_section(name, max_age=None):
             def work(cur):
                 cur.execute(
                     "SELECT data->%s, " + _SQL_STATE_VERSION +
-                    " FROM kv WHERE id=1", (name,))
+                    ", data->>'_stateId' FROM kv WHERE id=1",
+                    (name,))
                 row = cur.fetchone()
                 if row is None:
                     if 3 in _state_row_ids(cur):
                         raise DbUnavailable("state_row_missing")
+                    _check_state_identity({})
                     return (json.loads(json.dumps(
                         _SECTION_DEFAULTS.get(name))), 0)
+                _check_state_identity({"_stateId": row[2]})
                 value = row[0]
                 if value is None:
                     value = json.loads(json.dumps(
@@ -1102,6 +1220,7 @@ def load_section(name, max_age=None):
             value, version = _db_retry(work)
         else:
             data = _read_state_file()
+            _check_state_identity(data)
             value = data.get(name, _SECTION_DEFAULTS.get(name))
             version = data.get("_stateVersion", 0)
     except DbUnavailable:
@@ -1198,12 +1317,20 @@ def _run_mutator(mutator, data, allow_shrink):
     before_ann = json.dumps(data.get("announcements"), sort_keys=True)
     before_banner = json.dumps(data.get("banner"), sort_keys=True)
     before_stop = json.dumps(data.get("bookingStop"), sort_keys=True)
+    stamp = _state_stamp_needed(data)  # item 106, before any change
     result, dirty = mutator(data)
     if not dirty:
         after_json = json.dumps(data, ensure_ascii=False, sort_keys=True)
         if after_json != before_json:
             raise RuntimeError("mutator_changed_state_but_dirty_false")
-        return result, False, None, False, False, False
+        if stamp is None:
+            return result, False, None, False, False, False
+        # Adoption write: persist the identity stamp even when the
+        # mutator itself changed nothing.
+        data["_stateId"] = stamp
+        dirty = True
+    elif stamp is not None:
+        data["_stateId"] = stamp
     if _shrink_refused(before_count, _record_count(data), allow_shrink):
         raise DbUnavailable("shrink_guard")
     data["_stateVersion"] = int(data.get("_stateVersion", 0)) + 1
@@ -1332,19 +1459,29 @@ def _ping_known_db(install_id, fields):
     most frequent write the server gets. Returns None when the
     install is unknown (caller falls through to full register)."""
     def work(cur):
+        # Item 106: partial paths bypass transact(), so the identity
+        # gate (and adoption stamp) is applied here explicitly.
+        cur.execute("SELECT data->>'_stateId' FROM kv WHERE id=1")
+        id_row = cur.fetchone()
+        if id_row is None:
+            _check_state_identity({})
+            return None
+        stamp = _state_stamp_needed({"_stateId": id_row[0]})
         cur.execute(
             "UPDATE kv SET data = jsonb_set("
-            "jsonb_set(data, ARRAY['installs', %s], "
+            "jsonb_set(jsonb_set(data, ARRAY['installs', %s], "
             "(data->'installs'->%s) || %s::jsonb), "
             "'{_stateVersion}', to_jsonb("
-            + _SQL_STATE_VERSION + " + 1)) "
+            + _SQL_STATE_VERSION + " + 1)), "
+            "'{_stateId}', to_jsonb(COALESCE("
+            "data->>'_stateId', %s))) "
             "WHERE id=1 AND jsonb_typeof(data->'installs'->%s) "
             "= 'object' "
             "RETURNING data->'installs'->%s, "
             + _SQL_STATE_VERSION,
             (install_id, install_id,
              json.dumps(fields, ensure_ascii=False),
-             install_id, install_id))
+             stamp or "", install_id, install_id))
         row = cur.fetchone()
         return (row[0], int(row[1] or 0)) if row else None
     result = _db_retry(work)
@@ -1357,42 +1494,89 @@ def _ping_known_db(install_id, fields):
     return result
 
 
-def _booking_alert_owed(health, last_alert_at, now):
-    """Distinct-failure alert claim (element 20): stamp the
-    cooldown under the lock, but recognise our own stamp on an
+def _health_partition(health):
+    """Item 98 partitioned retention: identified and anonymous rows
+    keep separate windows, so neither can evict the other. Order
+    (chronological append) is preserved within the merged list."""
+    identified = [h for h in health if h.get("install")]
+    anon = [h for h in health if not h.get("install")]
+    keep = set()
+    for row in identified[-HEALTH_IDENTIFIED_MAX:]:
+        keep.add(id(row))
+    if HEALTH_ANON_MAX:
+        for row in anon[-HEALTH_ANON_MAX:]:
+            keep.add(id(row))
+    return [h for h in health if id(h) in keep]
+
+
+def _anon_ip_fingerprint(ip, now):
+    """Item 98: daily-rotating HMAC fingerprint of an anon
+    reporter's IP, for spotting one-source floods in stored rows
+    without storing the address. Keyed by a server secret when one
+    is configured; omitted (None) when none is, rather than storing
+    a brute-forceable plain hash of an IPv4 address."""
+    key = (ADMIN_PASSWORD_HASH or ADMIN_PASSWORD
+           or BRIDGE_SECRET or "")
+    if not key or not ip:
+        return None
+    day = datetime.fromtimestamp(now, timezone.utc).strftime("%Y%m%d")
+    return hmac.new(key.encode("utf-8"),
+                    ("anon-ip:" + day + ":" + str(ip)).encode("utf-8"),
+                    hashlib.sha256).hexdigest()[:16]
+
+
+def _booking_alert_owed(health, stamps, now):
+    """Distinct-failure alert claim (element 20), two tiers
+    (item 98): established installs alert at ALERT_DISTINCT_FAILS,
+    brand-new installs only at ALERT_NEW_DISTINCT_FAILS, each with
+    its own cooldown stamp — a manufactured new-install surge can
+    neither fire the established alert nor consume its cooldown.
+    Legacy rows without an "est" marker count as established (they
+    were written under the old identified rule). Stamps the
+    cooldown under the lock, but recognises our own stamp on an
     ambiguous-commit re-run so the push is still owed exactly
-    once; a failed push releases the claim (see _push_alert)
-    instead of eating it. Returns (alert, last_alert_at, claimed)."""
-    distinct = {h["install"] for h in health
-                if isinstance(h, dict) and h.get("install")
-                and h.get("outcome") == "fail"
-                and h.get("error") != "auth"
-                and (_ts_of(h.get("at")) or 0) >= now - 3600}
-    if len(distinct) < ALERT_DISTINCT_FAILS:
-        return None, last_alert_at, False
-    last = _safe_float(last_alert_at)
-    if last == now:
-        return len(distinct), last, False
-    if now - last >= ALERT_COOLDOWN_S:
-        return len(distinct), now, True
-    return None, last, False
+    once; a failed push releases the claim (see _push_alert).
+    stamps: {"est": ts, "new": ts}. Returns
+    ((count, tier) | None, stamps, claimed)."""
+    stamps = {"est": _safe_float((stamps or {}).get("est")),
+              "new": _safe_float((stamps or {}).get("new"))}
+    tiers = (("est", ALERT_DISTINCT_FAILS), ("new",
+             ALERT_NEW_DISTINCT_FAILS))
+    for tier, threshold in tiers:
+        distinct = {h["install"] for h in health
+                    if isinstance(h, dict) and h.get("install")
+                    and h.get("outcome") == "fail"
+                    and h.get("error") != "auth"
+                    and (h.get("est") is not False) == (tier == "est")
+                    and (_ts_of(h.get("at")) or 0) >= now - 3600}
+        if len(distinct) < threshold:
+            continue
+        last = stamps[tier]
+        if last == now:
+            return (len(distinct), tier), stamps, False
+        if now - last >= ALERT_COOLDOWN_S:
+            stamps[tier] = now
+            return (len(distinct), tier), stamps, True
+    return None, stamps, False
 
 
-def _booking_report_apply(health, inst, last_alert_at, row,
+def _booking_report_apply(health, inst, stamps, row,
                           install_id, ip, now):
     """Pure booking-report logic (item 33 extraction): operates on
-    the health rows + the reporter's install record + alert stamp
+    the health rows + the reporter's install record + alert stamps
     only, so DB mode can run it on a projection instead of the
     whole state blob. Returns ((stored, alert, anon_stored),
-    health, last_alert_at, dirty). Cleanup persists even when the
-    report is then shed; the anon IP counter is recorded by the
-    caller after commit (element 20 purity)."""
+    health, stamps, dirty); alert is (count, tier) or None.
+    Cleanup persists even when the report is then shed; the anon
+    IP counter is recorded by the caller after commit (element 20
+    purity)."""
     outcome, error, row_at = row["outcome"], row["error"], row["at"]
     cut = now - 30 * 86400
     before = len(health)
-    health = [h for h in health
-              if isinstance(h, dict)
-              and (_ts_of(h.get("at")) or 0) >= cut][-2000:]
+    health = _health_partition(
+        [h for h in health
+         if isinstance(h, dict)
+         and (_ts_of(h.get("at")) or 0) >= cut])
     cleanup = len(health) != before
     if not isinstance(inst, dict):
         inst = None
@@ -1401,6 +1585,10 @@ def _booking_report_apply(health, inst, last_alert_at, row,
     identified = bool(inst and seen
                       and now - seen <= ACTIVE_DAYS * 86400)
     ihash = _install_hash(install_id) if identified else None
+    first_seen = _ts_of(inst.get("firstSeen")) if inst else None
+    established = bool(first_seen is not None
+                       and now - first_seen
+                       >= ESTABLISHED_INSTALL_AGE_S)
     if identified:
         mine = [h for h in health
                 if h.get("install") == ihash
@@ -1413,10 +1601,10 @@ def _booking_report_apply(health, inst, last_alert_at, row,
             alert, claimed = None, False
             dirty = cleanup
             if outcome == "fail" and error != "auth":
-                alert, last_alert_at, claimed = _booking_alert_owed(
-                    health, last_alert_at, now)
+                alert, stamps, claimed = _booking_alert_owed(
+                    health, stamps, now)
                 dirty = dirty or claimed
-            return (exact, alert, False), health, last_alert_at, dirty
+            return (exact, alert, False), health, stamps, dirty
     else:
         # Exact-row duplicate = our ambiguous-commit re-run
         # (row_at is fixed per request); a real second report has
@@ -1424,22 +1612,26 @@ def _booking_report_apply(health, inst, last_alert_at, row,
         if any(h.get("anon") and h.get("at") == row_at
                and h.get("outcome") == outcome
                and h.get("error") == error for h in health):
-            return (True, None, False), health, last_alert_at, cleanup
+            return (True, None, False), health, stamps, cleanup
         if (_ip_count("anon_report", ip, 3600, now)
                 >= ANON_REPORTS_PER_IP_HOUR):
-            return (False, None, False), health, last_alert_at, cleanup
+            return (False, None, False), health, stamps, cleanup
     stored_row = dict(row)
     if ihash:
         stored_row["install"] = ihash
+        stored_row["est"] = established
     else:
         stored_row["anon"] = True
+        fingerprint = _anon_ip_fingerprint(ip, now)
+        if fingerprint:
+            stored_row["ipf"] = fingerprint
     health.append(stored_row)
-    health = health[-2000:]
+    health = _health_partition(health)
     alert = None
     if identified and outcome == "fail" and error != "auth":
-        alert, last_alert_at, _claimed = _booking_alert_owed(
-            health, last_alert_at, now)
-    return (True, alert, not identified), health, last_alert_at, True
+        alert, stamps, _claimed = _booking_alert_owed(
+            health, stamps, now)
+    return (True, alert, not identified), health, stamps, True
 
 
 def _booking_report_db(row, install_id, ip, now):
@@ -1457,34 +1649,48 @@ def _booking_report_db(row, install_id, ip, now):
             "SELECT data->'bookingHealth', "
             "data->'installs'->%s, "
             + _sql_stamp("lastAdminAlertAt") + ", "
-            + _SQL_STATE_VERSION + " "
+            + _SQL_STATE_VERSION + ", data->>'_stateId', "
+            + _sql_stamp("lastBookingNewAlertAt") + " "
             "FROM kv WHERE id=1 FOR UPDATE",
             (install_id if INSTALL_ID_RE.match(install_id) else "",))
         found = cur.fetchone()
         if found is None:
             if 3 in _state_row_ids(cur):
                 raise DbUnavailable("state_row_missing")
+            _check_state_identity({})
             return None
-        health, inst, last_alert_at, version = found
+        (health, inst, last_alert_at, version, state_id,
+         last_new_alert_at) = found
+        stamp = _state_stamp_needed({"_stateId": state_id})
         if health is None:
             health = []
         if not isinstance(health, list):
             raise DbUnavailable("state_row_corrupt")
-        result, health, last_alert_at, dirty = _booking_report_apply(
-            health, inst, _safe_float(last_alert_at), row,
-            install_id, ip, now)
+        result, health, stamps, dirty = _booking_report_apply(
+            health, inst,
+            {"est": _safe_float(last_alert_at),
+             "new": _safe_float(last_new_alert_at)},
+            row, install_id, ip, now)
+        if stamp is not None:
+            dirty = True  # adoption stamp rides this write (106)
         if dirty:
             cur.execute(
                 "UPDATE kv SET data = jsonb_set("
-                "jsonb_set(jsonb_set(data, '{bookingHealth}', "
-                "%s::jsonb), '{lastAdminAlertAt}', "
+                "jsonb_set(jsonb_set(jsonb_set(jsonb_set(data, "
+                "'{bookingHealth}', %s::jsonb), "
+                "'{lastAdminAlertAt}', "
+                "to_jsonb(%s::double precision)), "
+                "'{lastBookingNewAlertAt}', "
                 "to_jsonb(%s::double precision)), "
                 "'{_stateVersion}', to_jsonb("
-                + _SQL_STATE_VERSION + " + 1)) "
+                + _SQL_STATE_VERSION + " + 1)), "
+                "'{_stateId}', to_jsonb(COALESCE("
+                "data->>'_stateId', %s))) "
                 "WHERE id=1 "
                 "RETURNING " + _SQL_STATE_VERSION,
                 (json.dumps(health, ensure_ascii=False),
-                 _safe_float(last_alert_at)))
+                 _safe_float(stamps["est"]),
+                 _safe_float(stamps["new"]), stamp or ""))
             updated = cur.fetchone()
             version = int(updated[0]) if updated else version + 1
         return result, version, dirty
@@ -1651,8 +1857,18 @@ def db_probe():
     try:
         with _connect(DB_CONNECT_TIMEOUT_S) as conn, \
                 conn.cursor() as cur:
-            cur.execute("SELECT 1")
-            cur.fetchone()
+            # Item 106: probe the kv table itself (SELECT 1 proved
+            # only that SOME database answered) and the identity
+            # stamp, so a wrong/empty database never reads green.
+            cur.execute(
+                "SELECT data->>'_stateId' FROM kv WHERE id=1")
+            row = cur.fetchone()
+            if row is None:
+                if 3 in _state_row_ids(cur):
+                    raise DbUnavailable("state_row_missing")
+                _check_state_identity({})
+            else:
+                _check_state_identity({"_stateId": row[0]})
         globals()["_db_ever_ok"] = True
         _db_status.update(ok=True, at=time.time(), error=None)
         return True
@@ -1742,6 +1958,10 @@ _guard_lock = threading.Lock()
 _ip_hits = {}        # (bucket, ip) -> deque[timestamps]
 _ping_buckets = {}   # installId -> [tokens, updated_at]
 _admin_failures = {}  # ip -> deque[timestamps] (logging only, no lockout)
+# Item 101: requests with NO admin credential at all are probes, not
+# password guesses: counted here in memory only (no DB write, no
+# alert push), never in the persistent guessing counter.
+_admin_probes = {}    # ip -> deque[timestamps]
 _bridge_fail_slot = [0.0]  # next bridge-auth failure reply time (item 39)
 # Item 63: bridge failures counted separately from admin
 # failures — neither counter ever touches the other, so a
@@ -1758,6 +1978,7 @@ def _reset_guard_state(clear_persistent=True):
         _ip_hits.clear()
         _ping_buckets.clear()
         _admin_failures.clear()
+        _admin_probes.clear()
         _bridge_fail_slot[0] = 0.0
         _bridge_failures.clear()
     _lane_reset()
@@ -1976,7 +2197,8 @@ def _support_unread(data, app=None):
     alert/cooldown view), an app id counts only that app's inbox."""
     return sum(1 for m in data["supportMessages"]
                if not m.get("read")
-               and (app is None or _record_app(m) == app))
+               and (app is None
+                    or _support_record_app(m) == app))
 
 
 def _thread_hash(secret):
@@ -2000,14 +2222,28 @@ def _support_admin_view(msg):
     identity is ALWAYS unverified — the admin UI must label it
     «هوية غير موثقة» and never present it as the real student."""
     view = {k: v for k, v in msg.items() if k != "threadHash"}
-    # Always explicit in the admin view, even for a pre-wajabati
-    # record that has no stored app field yet.
-    view["app"] = _record_app(msg)
+    # 2.8.14 hidden identity: anonymous-display messages keep
+    # their identity at the server; the inbox payload withholds
+    # the fields themselves (only identityStored says one exists)
+    # until the admin reveals via /admin/support/reveal.
+    stored_identity = bool(msg.get("name") or msg.get("matricule")
+                           or msg.get("wilaya")
+                           or msg.get("residence"))
+    view["anonymous"] = msg.get("anonymous") is True
+    view["identityStored"] = stored_identity
+    if view["anonymous"]:
+        for k in ("name", "matricule", "wilaya", "residence"):
+            view.pop(k, None)
+    # Always explicit in the admin view; the badge comes from the
+    # bridge source, never a stored direct-path claim (item 103).
+    view["app"] = _support_record_app(msg)
     view["replies"] = _support_replies(msg)
     view["canReply"] = bool(msg.get("threadHash"))
     view["identityVerified"] = False
     view["identityUnverified"] = bool(msg.get("name")
-                                      or msg.get("matricule"))
+                                      or msg.get("matricule")
+                                      or msg.get("wilaya")
+                                      or msg.get("residence"))
     return view
 
 
@@ -2217,8 +2453,9 @@ def _support_bulk(data, action, ids, scope, app=DEFAULT_APP,
         if ids is not None:
             if str(m.get("id")) not in ids:
                 return False
-            return not app_explicit or _record_app(m) == app
-        if _record_app(m) != app:
+            return (not app_explicit
+                    or _support_record_app(m) == app)
+        if _support_record_app(m) != app:
             return False
         if scope == "read":
             return bool(m.get("read"))
@@ -2307,14 +2544,45 @@ def _support_add(data, item, now):
                     if isinstance(r, dict)):
                 alert, dirty = _support_duplicate_alert(data, now)
                 return ("duplicate", alert, msg.get("id")), dirty
-            if len(replies) >= SUPPORT_MAX_REPLIES:
+            if msg.get("blocked"):
+                # 2.8.13 abuse handling: admin stopped this
+                # conversation; follow-ups are refused loudly
+                # (403 conversation_blocked), never stored. A
+                # duplicate retry of an already-stored follow-up
+                # was answered above, before this check.
+                return ("blocked", None, msg.get("id")), False
+            # Item 103 rider: reply caps are per side — a student
+            # filling their side must not lock the admin out of
+            # answering (and vice versa in _support_admin_reply).
+            if sum(1 for r in replies if isinstance(r, dict)
+                   and r.get("from") == "student") \
+                    >= SUPPORT_MAX_REPLIES:
                 return ("thread_full", None, msg.get("id")), False
             if _clean_app(msg.get("app")) is None:
-                # Thread opened before app tagging (or by an old
-                # client): the follow-up sender is the thread
-                # owner, so their app tag is the thread's app.
+                # Thread opened before app tagging: stamp this
+                # server's own app (item 103), never a body claim.
                 # An already-tagged thread never flips app.
-                msg["app"] = _record_app(item)
+                msg["app"] = OWN_APP
+            # 2.8.14: a follow-up carries account identity too.
+            # Adopt/refresh the stored identity; a thread that
+            # had none (opened truly anonymous by an old client)
+            # or was anonymous-display stays hidden until a
+            # gated reveal — the follow-up field states this.
+            had_identity = bool(msg.get("name")
+                                or msg.get("matricule")
+                                or msg.get("wilaya")
+                                or msg.get("residence"))
+            # An identified-display root keeps its original
+            # identity: a follow-up cannot rewrite who the
+            # admin already sees.
+            if not had_identity or msg.get("anonymous") is True:
+                for k in ("name", "matricule", "wilaya",
+                          "residence"):
+                    if item.get(k):
+                        msg[k] = item[k]
+            if not had_identity and (item.get("name")
+                                     or item.get("matricule")):
+                msg["anonymous"] = True
             replies.append({"id": item["id"], "from": "student",
                             "text": item["text"], "at": item["at"]})
             msg["replies"] = replies
@@ -2341,7 +2609,7 @@ def _support_add(data, item, now):
     if recent >= SUPPORT_GLOBAL_PER_HOUR:
         return ("rate", None, item["id"]), dirty
     item.setdefault("replies", [])
-    item["app"] = _record_app(item)
+    item["app"] = OWN_APP  # item 103: server-stamped, see route
     item["lastAt"] = item["at"]
     messages.append(item)
     return ("stored", _claim_support_alert(data, now), item["id"]), True
@@ -2365,7 +2633,8 @@ def _support_admin_reply(data, target_id, reply):
         if any(str(r.get("id")) == str(reply["id"]) for r in replies
                if isinstance(r, dict)):
             return ("duplicate", msg["threadHash"]), False
-        if len(replies) >= SUPPORT_MAX_REPLIES:
+        if sum(1 for r in replies if isinstance(r, dict)
+               and r.get("from") == "admin") >= SUPPORT_MAX_REPLIES:
             return ("thread_full", None), False
         replies.append(reply)
         msg["replies"] = replies
@@ -2373,6 +2642,49 @@ def _support_admin_reply(data, target_id, reply):
         msg["lastAt"] = reply["at"]
         return ("ok", msg["threadHash"]), True
     return ("not_found", None), False
+
+
+def _support_set_blocked(data, target_id, blocked):
+    """transact() mutator (2.8.13): stop / un-stop one support
+    conversation. Returns (status, dirty); status "ok" or
+    "not_found". Only the flag flips — text, identity and replies
+    stay for the admin record, and the admin can still reply or
+    delete. Blocking is per-conversation (thread secret), never
+    per-matricule: attached identity is unverified free text, so
+    blocking by it could silence the impersonated student."""
+    for msg in data["supportMessages"]:
+        if str(msg.get("id")) != str(target_id):
+            continue
+        if bool(msg.get("blocked")) == bool(blocked):
+            return "ok", False
+        if blocked:
+            msg["blocked"] = True
+        else:
+            msg.pop("blocked", None)
+        return "ok", True
+    return "not_found", False
+
+
+def _support_reveal_identity(data, target_id, at_iso):
+    """transact() mutator (2.8.14): reveal one hidden identity to
+    the admin. Returns ((status, identity), dirty); status "ok"
+    or "not_found". Every reveal is audit-logged (message id +
+    time, never the identity) in supportRevealLog, capped at
+    500 entries. Identity stays labelled unverified client-side:
+    it is free text from an unauthenticated POST."""
+    for msg in data["supportMessages"]:
+        if str(msg.get("id")) != str(target_id):
+            continue
+        identity = {k: msg[k] for k in
+                    ("name", "matricule", "wilaya", "residence")
+                    if msg.get(k)}
+        log = data.setdefault("supportRevealLog", [])
+        if not isinstance(log, list):
+            log = data["supportRevealLog"] = []
+        log.append({"id": str(target_id), "at": at_iso})
+        del log[:-500]
+        return ("ok", identity), True
+    return ("not_found", {}), False
 
 
 # ---- bridge helpers (see BRIDGE_* env above) ----
@@ -2453,43 +2765,204 @@ def _bridge_receive_allowed(path):
     return True
 
 
+def _bridge_post_once(path, payload):
+    """One delivery attempt. Returns "ok" (2xx), "permanent"
+    (4xx that retrying the same bytes cannot heal) or "retry"."""
+    if not _bridge_enabled():
+        return "retry"
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    try:
+        req = urllib.request.Request(
+            BRIDGE_PEER_URL + path, data=body, method="POST")
+        req.add_header("Content-Type", "application/json")
+        req.add_header("X-Bridge-Secret", BRIDGE_SECRET)
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            if 200 <= resp.status < 300:
+                return "ok"
+            return "retry"
+    except urllib.error.HTTPError as exc:
+        print("bridge %s failed: HTTP %d" % (path, exc.code),
+              file=sys.stderr, flush=True)
+        if exc.code in (400, 401, 403, 404, 410, 413):
+            return "permanent"
+        return "retry"
+    except Exception as exc:
+        print("bridge %s failed: %s" % (path, type(exc).__name__),
+              file=sys.stderr, flush=True)
+        return "retry"
+
+
 def _bridge_post(path, payload):
-    """POST to the peer server with retries (free-tier cold start
-    can take ~50s; the caller runs this on a daemon thread, never
-    on a student/admin request path). Returns True on 2xx.
-    Permanent 4xx (bad payload, wrong direction) is not retried;
-    429/5xx/network failures are (item 39)."""
+    """POST to the peer with the legacy in-thread retries (kept for
+    direct callers/tests). Production forwarding goes through the
+    durable outbox below (item 75), not this fire-and-forget path:
+    0/5/20/60 s of retries then silent loss, with the sender already
+    answered 200, is how replies/announcements/deletes diverged."""
     if not _bridge_enabled():
         return False
-    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-    for attempt, delay in enumerate((0, 5, 20, 60)):
+    for delay in (0, 5, 20, 60):
         if delay:
             time.sleep(delay)
-        try:
-            req = urllib.request.Request(
-                BRIDGE_PEER_URL + path, data=body, method="POST")
-            req.add_header("Content-Type", "application/json")
-            req.add_header("X-Bridge-Secret", BRIDGE_SECRET)
-            with urllib.request.urlopen(req, timeout=60) as resp:
-                if 200 <= resp.status < 300:
-                    return True
-        except urllib.error.HTTPError as exc:
-            print("bridge %s attempt %d failed: HTTP %d"
-                  % (path, attempt, exc.code),
-                  file=sys.stderr, flush=True)
-            if exc.code in (400, 401, 403, 404, 410, 413):
-                return False
-        except Exception as exc:
-            print("bridge %s attempt %d failed: %s"
-                  % (path, attempt, type(exc).__name__),
-                  file=sys.stderr, flush=True)
+        result = _bridge_post_once(path, payload)
+        if result == "ok":
+            return True
+        if result == "permanent":
+            return False
     return False
 
 
-def _bridge_async(path, payload):
-    if _bridge_enabled():
-        threading.Thread(target=_bridge_post, args=(path, payload),
+# ---- durable bridge outbox (item 75) -------------------------------
+# Every forwarded event is persisted in state (bridgeOutbox) BEFORE
+# any delivery attempt, deduped by a deterministic id, and drained
+# by ONE sequential worker with exponential backoff for up to
+# BRIDGE_OUTBOX_MAX_AGE_S. A peer outage / Render sleep / deploy no
+# longer loses events after ~85 s, and a 500-thread bulk delete
+# enqueues in one transaction and drains sequentially instead of
+# spawning 500 threads against the peer's 2-per-IP lane. Receivers
+# are idempotent (reply ids, announcement bridgeId, tombstones,
+# stale-snapshot guard), so redelivery after an ambiguous failure
+# is safe.
+BRIDGE_OUTBOX_MAX = _env_int("BRIDGE_OUTBOX_MAX", 1000, 10, 100000)
+BRIDGE_OUTBOX_MAX_AGE_S = _env_int(
+    "BRIDGE_OUTBOX_MAX_AGE_S", 7 * 86400, 3600, 2592000)
+_bridge_drain_lock = threading.Lock()
+
+
+def _bridge_outbox_id(path, payload):
+    canonical = json.dumps(payload, ensure_ascii=False, sort_keys=True,
+                           separators=(",", ":"))
+    return hashlib.sha256(
+        (path + "\n" + canonical).encode("utf-8")).hexdigest()[:32]
+
+
+def _bridge_enqueue_many(events, now=None):
+    """Persist (path, payload) events in ONE transaction. Returns
+    the number newly enqueued (dedupe by deterministic id)."""
+    if not events or not _bridge_enabled():
+        return 0
+    now = time.time() if now is None else now
+    prepared = [(_bridge_outbox_id(path, payload), path, payload)
+                for path, payload in events]
+
+    def mutate(data):
+        outbox = data.setdefault("bridgeOutbox", [])
+        cut = now - BRIDGE_OUTBOX_MAX_AGE_S
+        kept = [e for e in outbox if isinstance(e, dict)
+                and _safe_float(e.get("at")) >= cut]
+        known = {e.get("id") for e in kept}
+        added = 0
+        for event_id, path, payload in prepared:
+            if event_id in known:
+                continue
+            kept.append({"id": event_id, "path": path,
+                         "payload": payload, "at": now,
+                         "attempts": 0, "nextAt": now})
+            known.add(event_id)
+            added += 1
+        if len(kept) > BRIDGE_OUTBOX_MAX:
+            # Bound state growth: oldest undelivered events drop
+            # first, loudly. Deletes are re-derivable from
+            # tombstones; a cap this size means a long peer outage.
+            dropped = len(kept) - BRIDGE_OUTBOX_MAX
+            print("bridge outbox cap: dropping %d oldest events"
+                  % dropped, file=sys.stderr, flush=True)
+            kept = kept[-BRIDGE_OUTBOX_MAX:]
+        changed = kept != outbox
+        data["bridgeOutbox"] = kept
+        return added, changed
+
+    added = transact(mutate, allow_shrink=True)
+    if added:
+        _wake_scheduler()
+        threading.Thread(target=_bridge_outbox_drain,
                          daemon=True).start()
+    return added
+
+
+def _bridge_enqueue(path, payload, now=None):
+    return _bridge_enqueue_many([(path, payload)], now=now)
+
+
+def _bridge_outbox_drain(limit=50, now=None):
+    """Deliver due outbox events sequentially (single-flight).
+    Success/permanent-4xx removes the event; transient failure
+    backs off 30 s doubling to 1 h; events older than the max age
+    expire loudly. Returns (delivered, remaining)."""
+    if not _bridge_enabled():
+        return 0, 0
+    if not _bridge_drain_lock.acquire(blocking=False):
+        return 0, -1  # another drainer owns it
+    delivered = 0
+    try:
+        for _ in range(limit):
+            now = time.time() if now is None else now
+
+            def claim(data):
+                outbox = data.get("bridgeOutbox", [])
+                cut = now - BRIDGE_OUTBOX_MAX_AGE_S
+                fresh = [e for e in outbox if isinstance(e, dict)
+                         and _safe_float(e.get("at")) >= cut]
+                expired = len(outbox) - len(fresh)
+                due = [e for e in fresh
+                       if _safe_float(e.get("nextAt")) <= now]
+                due.sort(key=lambda e: _safe_float(e.get("at")))
+                event = dict(due[0]) if due else None
+                if expired:
+                    print("bridge outbox: %d events expired "
+                          "undelivered" % expired,
+                          file=sys.stderr, flush=True)
+                    data["bridgeOutbox"] = fresh
+                return (event, len(fresh)), bool(expired)
+
+            event, remaining = transact(claim, allow_shrink=True)
+            if event is None:
+                return delivered, remaining
+            result = _bridge_post_once(event["path"],
+                                       event["payload"])
+            finished_at = time.time() if now is None else now
+
+            def finish(data):
+                outbox = data.get("bridgeOutbox", [])
+                if result in ("ok", "permanent"):
+                    kept = [e for e in outbox
+                            if e.get("id") != event["id"]]
+                    data["bridgeOutbox"] = kept
+                    return len(kept), kept != outbox
+                for entry in outbox:
+                    if entry.get("id") == event["id"]:
+                        attempts = int(entry.get("attempts") or 0) + 1
+                        entry["attempts"] = attempts
+                        entry["nextAt"] = finished_at + min(
+                            3600, 30 * (2 ** min(attempts - 1, 7)))
+                        break
+                return len(outbox), True
+
+            remaining = transact(finish, allow_shrink=True)
+            if result == "ok":
+                delivered += 1
+            elif result == "permanent":
+                print("bridge outbox: permanent failure %s, dropped"
+                      % event["path"], file=sys.stderr, flush=True)
+            else:
+                # Peer is struggling: stop this drain round rather
+                # than hammering it with the whole queue.
+                return delivered, remaining
+        return delivered, remaining
+    finally:
+        _bridge_drain_lock.release()
+
+
+def _bridge_async(path, payload):
+    """Forward one event durably (item 75): enqueue, then drain.
+    Name kept for call sites; nothing is fire-and-forget any more.
+    Enqueue failure is logged, never raised into the request path
+    (the originating action already committed and replied)."""
+    try:
+        _bridge_enqueue(path, payload)
+    except Exception as exc:
+        print("bridge enqueue failed %s: %s"
+              % (path, type(exc).__name__),
+              file=sys.stderr, flush=True)
 
 
 def _bridge_snapshot(msg):
@@ -2515,8 +2988,9 @@ def _bridge_forward_support(root_id):
         for msg in stored if isinstance(stored, list) else []:
             if isinstance(msg, dict) \
                     and str(msg.get("id")) == str(root_id):
-                _bridge_post("/bridge/support",
-                             {"message": _bridge_snapshot(msg)})
+                _bridge_enqueue(
+                    "/bridge/support",
+                    {"message": _bridge_snapshot(msg)})
                 return
     threading.Thread(target=work, daemon=True).start()
 
@@ -2627,7 +3101,7 @@ def _clean_bridge_snapshot(snap, now):
         last_iso, last_ts = at_iso, at_ts
     raw_replies = snap.get("replies", [])
     if not isinstance(raw_replies, list) \
-            or len(raw_replies) > SUPPORT_MAX_REPLIES:
+            or len(raw_replies) > 2 * SUPPORT_MAX_REPLIES:
         return None
     replies = []
     for raw in raw_replies:
@@ -2635,6 +3109,11 @@ def _clean_bridge_snapshot(snap, now):
         if reply is None:
             return None
         replies.append(reply)
+    # Item 103 rider: caps are per side, in snapshots too.
+    for side in ("student", "admin"):
+        if sum(1 for r in replies if r["from"] == side) \
+                > SUPPORT_MAX_REPLIES:
+            return None
     clean = {"id": root_id, "text": text, "at": at_iso,
              "lastAt": last_iso, "lastTs": last_ts,
              "read": snap.get("read") is True,
@@ -2648,8 +3127,19 @@ def _clean_bridge_snapshot(snap, now):
     if matricule:
         clean["matricule"] = matricule
     version = _clean_support_line(snap.get("version"), 20)
+    if version.endswith("-a"):
+        clean["anonymous"] = True
+        version = version[:-2]
+    if snap.get("anonymous") is True:
+        clean["anonymous"] = True
     if version:
         clean["version"] = version
+    wilaya = _clean_wilaya(snap.get("wilaya", ""))
+    if wilaya:
+        clean["wilaya"] = wilaya
+    residence = _clean_support_line(snap.get("residence"), 120)
+    if residence:
+        clean["residence"] = residence
     thread_hash = snap.get("threadHash")
     if isinstance(thread_hash, str) \
             and _THREAD_HASH_RE.match(thread_hash):
@@ -2690,9 +3180,12 @@ def _bridge_receive_support(data, snap, now):
                     "replies": clean["replies"],
                     "app": "wajabati", "source": "wajabati",
                     "bridgeRootId": root_id})
-        for k in ("name", "matricule", "version"):
+        for k in ("name", "matricule", "version",
+                  "wilaya", "residence"):
             if clean.get(k):
                 msg[k] = clean[k]
+        if clean.get("anonymous"):
+            msg["anonymous"] = True
         if clean.get("threadHash") and not msg.get("threadHash"):
             msg["threadHash"] = clean["threadHash"]
         # A follow-up (newer activity, unread at source) makes the
@@ -2719,7 +3212,8 @@ def _bridge_receive_support(data, snap, now):
             "read": clean["read"], "app": "wajabati",
             "source": "wajabati", "bridgeRootId": root_id,
             "replies": clean["replies"]}
-    for k in ("name", "matricule", "version", "threadHash"):
+    for k in ("name", "matricule", "version", "threadHash",
+              "wilaya", "residence", "anonymous"):
         if clean.get(k):
             item[k] = clean[k]
     messages.append(item)
@@ -2740,7 +3234,8 @@ def _bridge_receive_reply(data, root_id, reply):
         if any(str(r.get("id")) == str(reply.get("id"))
                for r in replies if isinstance(r, dict)):
             return ("duplicate", msg.get("threadHash")), False
-        if len(replies) >= SUPPORT_MAX_REPLIES:
+        if sum(1 for r in replies if isinstance(r, dict)
+               and r.get("from") == "admin") >= SUPPORT_MAX_REPLIES:
             return ("thread_full", None), False
         replies.append(reply)
         msg["replies"] = replies
@@ -2971,7 +3466,7 @@ def _run_maintenance(now=None):
                 continue
             if _ts_of(h.get("at")) >= cut:
                 kept_health.append(h)
-        data["bookingHealth"] = kept_health[-2000:]
+        data["bookingHealth"] = _health_partition(kept_health)
         tomb_cut = now - BRIDGE_TOMBSTONE_DAYS * 86400
         kept_tombs = []
         for tomb in data.get("bridgeTombstones", []):
@@ -3012,6 +3507,13 @@ def _scheduler_loop():
         sleep_s = SCHEDULER_MAX_SLEEP_S
         try:
             now = time.time()
+            if _bridge_enabled():
+                try:
+                    _bridge_outbox_drain()
+                except Exception as exc:
+                    print("bridge outbox drain failed:",
+                          type(exc).__name__, file=sys.stderr,
+                          flush=True)
             announcements, last_prune = _scheduler_state()
             next_due = _next_due_at(announcements, now)
             if next_due is not None and next_due <= now:
@@ -3034,6 +3536,10 @@ def _scheduler_loop():
                 wake_at = min(wake_at, next_due)
             sleep_s = min(SCHEDULER_MAX_SLEEP_S,
                           max(1.0, wake_at - time.time()))
+            if _bridge_enabled():
+                # Retry due outbox events promptly (backoff floors
+                # at 30 s) instead of at the 15-minute ceiling.
+                sleep_s = min(sleep_s, 60)
         except Exception as exc:
             print("scheduler check failed:", type(exc).__name__,
                   file=sys.stderr, flush=True)
@@ -3464,6 +3970,11 @@ def _startup_config_issues():
     for name in _ENV_ISSUES:
         add("WARN", "env_invalid:" + name)
     mode = _storage_mode()
+    if EXPECTED_STATE_ID and not _expected_state_id():
+        add("WARN", "expected_state_id_malformed")
+    elif mode == "db" and not _expected_state_id():
+        # Item 106 adoption pending: stamp is being written; pin it.
+        add("WARN", "expected_state_id_unset")
     if mode == "unconfigured":
         add("FATAL", "storage_unconfigured")
     elif mode == "file":
@@ -3529,6 +4040,93 @@ def _booking_stop_view(value):
                 value.get("updatedAt"), str) else None}
 
 
+class _DeadlineReader:
+    """Item 74: absolute-deadline socket reader for request headers.
+
+    The socket timeout alone is per-recv: a byte every 14 s against a
+    15 s timeout held a handler thread forever, and 64 such dribbles
+    exhausted every thread before the lanes ever saw a request.
+    This wrapper bounds the WHOLE header block (and, once the path
+    is known, the body) by one absolute deadline: every fill gets
+    only the time remaining, so dribbling cannot extend it."""
+
+    def __init__(self, handler, raw):
+        self._handler = handler
+        self._raw = raw
+        self._buf = bytearray()
+
+    def _fill(self, want=8192):
+        handler = self._handler
+        deadline = handler._deadline
+        if deadline is None:
+            started = handler._request_started or time.time()
+            deadline = started + REQUEST_DEADLINE_S
+        remaining = deadline - time.time()
+        if remaining <= 0:
+            raise TimeoutError("request_deadline")
+        try:
+            handler.connection.settimeout(
+                min(handler.timeout, HTTP_TIMEOUT_S, remaining))
+        except OSError:
+            pass
+        chunk = self._raw.read1(want)
+        if chunk:
+            self._buf += chunk
+        return bool(chunk)
+
+    def readline(self, size=-1):
+        while True:
+            idx = self._buf.find(b"\n")
+            if idx >= 0:
+                end = idx + 1
+                if 0 <= size < end:
+                    end = size
+                line = bytes(self._buf[:end])
+                del self._buf[:end]
+                return line
+            if 0 <= size <= len(self._buf):
+                line = bytes(self._buf[:size])
+                del self._buf[:size]
+                return line
+            if not self._fill():
+                line = bytes(self._buf)
+                self._buf.clear()
+                return line
+
+    def read1(self, size=-1):
+        if self._buf:
+            if size is None or size < 0:
+                size = len(self._buf)
+            chunk = bytes(self._buf[:size])
+            del self._buf[:size]
+            return chunk
+        # Fill through the deadline, then hand back what arrived.
+        if not self._fill(8192 if not size or size < 0 else size):
+            return b""
+        return self.read1(size)
+
+    def read(self, size=-1):
+        if size is None or size < 0:
+            chunks = [bytes(self._buf)]
+            self._buf.clear()
+            while self._fill():
+                chunks.append(bytes(self._buf))
+                self._buf.clear()
+            return b"".join(chunks)
+        while len(self._buf) < size:
+            if not self._fill():
+                break
+        chunk = bytes(self._buf[:size])
+        del self._buf[:size]
+        return chunk
+
+    def close(self):
+        try:
+            self._raw.close()
+        except Exception:
+            pass
+
+
 class Handler(BaseHTTPRequestHandler):
     # Bounded socket waits (element 20): a slow-loris client that
     # dribbles headers/body is cut at HTTP_TIMEOUT_S instead of
@@ -3540,6 +4138,8 @@ class Handler(BaseHTTPRequestHandler):
     disable_nagle_algorithm = True
     _deadline = None
     _request_started = None
+    _replied = False
+    _admin_verified_digest = None
 
     def log_message(self, *args):
         pass
@@ -3547,6 +4147,8 @@ class Handler(BaseHTTPRequestHandler):
     def setup(self):
         super().setup()
         self._request_started = time.time()
+        # Item 74: headers are read against an absolute deadline.
+        self.rfile = _DeadlineReader(self, self.rfile)
 
     def handle_one_request(self):
         # Item 63 total deadline starts when header parsing starts,
@@ -3555,6 +4157,8 @@ class Handler(BaseHTTPRequestHandler):
         # and enforced chunk-by-chunk in read_json).
         self._request_started = time.time()
         self._deadline = None
+        self._replied = False
+        self._admin_verified_digest = None
         try:
             self.connection.settimeout(self.timeout)
         except OSError:
@@ -3575,6 +4179,15 @@ class Handler(BaseHTTPRequestHandler):
         return self._deadline - time.time()
 
     def reply(self, code, obj, headers=None):
+        # Item 74: exactly one reply per request. An exception after
+        # a 200 used to make _dispatch send a second response on the
+        # same keep-alive connection, poisoning the next request.
+        if self._replied:
+            print("reply suppressed: already replied this request",
+                  file=sys.stderr, flush=True)
+            self.close_connection = True
+            return
+        self._replied = True
         # errors="replace": a legacy stored lone surrogate must not
         # turn this reply (or the 500 handler retrying it) into a
         # crash loop (item 42); new input rejects surrogates below.
@@ -3730,27 +4343,30 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             return self.client_address[0]
 
-    def admin_ok(self, given_b=None):
-        """given_b: password bytes already recovered by the caller
-        (JSON body password, UTF-8 encoded). None = read the
-        X-Admin-Password header: its bytes arrive latin-1-decoded,
-        so re-encoding that way recovers the exact bytes sent
-        (UTF-8 for a non-ASCII password); compare_digest on str
-        raises TypeError for non-ASCII (used to surface as 500)."""
+    def _admin_credential(self, given_b=None):
+        """Presented credential bytes, or None when NO credential was
+        presented (item 101): missing/empty header, a duplicated
+        credential header, or an empty booking-stop body password
+        with no header. given_b: password bytes already recovered by
+        the caller (JSON body password, UTF-8 encoded). None = read
+        the X-Admin-Password header: its bytes arrive latin-1-
+        decoded, so re-encoding that way recovers the exact bytes
+        sent (UTF-8 for a non-ASCII password)."""
         if given_b is None:
             headers = self.headers.get_all("X-Admin-Password") or []
-            if len(headers) > 1:
-                return False  # duplicate credential header: refuse
-            given = headers[0] if headers else ""
-            if not given:
-                return False
+            if len(headers) != 1 or not headers[0]:
+                return None
             try:
-                given_b = given.encode("latin-1")
+                given_b = headers[0].encode("latin-1")
             except UnicodeEncodeError:
-                given_b = given.encode("utf-8", "ignore")
-        if not given_b or not _admin_password_configured():
+                given_b = headers[0].encode("utf-8", "ignore")
+        return given_b or None
+
+    def admin_ok(self, given_b=None):
+        cred = self._admin_credential(given_b)
+        if not cred or not _admin_password_configured():
             return False
-        return _verify_admin_password(given_b)
+        return _verify_admin_password(cred)
 
     def admin_guard(self, given_b=None):
         """True if the admin password is correct; otherwise replies
@@ -3766,11 +4382,43 @@ class Handler(BaseHTTPRequestHandler):
         its globally-spaced fixed delay. Failures are logged (never
         the password) so guessing is visible in Render logs."""
         ip = self.client_ip()
-        if self.admin_ok(given_b):
-            with _guard_lock:
-                _admin_failures.pop(ip, None)
-            return True
+        cred = self._admin_credential(given_b)
+        if cred and _admin_password_configured():
+            # Item 74: verify ONCE per request. The pre-body guard
+            # and the branch guard used to each run PBKDF2-600k for
+            # every admin POST. A digest of the verified credential
+            # is cached for this request only; a different presented
+            # credential is always verified fresh.
+            digest = hashlib.sha256(cred).digest()
+            if digest == self._admin_verified_digest or \
+                    _verify_admin_password(cred):
+                self._admin_verified_digest = digest
+                with _guard_lock:
+                    _admin_failures.pop(ip, None)
+                return True
         now = time.time()
+        if not cred:
+            # Item 101: no credential presented is a probe, not a
+            # guess. It must not feed the persistent guessing
+            # counter/alert (one IP touching an admin path 20x/hour
+            # used to fire a false "wrong password" push hourly and
+            # write the DB per touch). In-memory probe count only,
+            # same fixed delay + 401 shape as a wrong password.
+            with _guard_lock:
+                dq = _admin_probes.setdefault(ip, deque())
+                cut = now - ADMIN_FAILURE_WINDOW_S
+                while dq and dq[0] < cut:
+                    dq.popleft()
+                dq.append(now)
+                probe_count = len(dq)
+            print("admin probe (no credential) ip=%s count=%d"
+                  % (ip, probe_count), file=sys.stderr, flush=True)
+            if ADMIN_FAIL_DELAY_S > 0:
+                time.sleep(min(ADMIN_FAIL_DELAY_S,
+                               max(0.0, self._remaining_s())))
+            self.close_connection = True
+            self.reply(401, {"error": "unauthorized"})
+            return False
         with _guard_lock:
             dq = _admin_failures.setdefault(ip, deque())
             cut = now - ADMIN_FAILURE_WINDOW_S
@@ -3875,6 +4523,10 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if time.time() - _db_status["at"] > 60:
                 db_probe()
+            try:
+                state_id = load_cached().get("_stateId")
+            except Exception:
+                state_id = None
             return self.reply(200, {
                 "ok": _storage_mode() != "unconfigured",
                 "storage": _storage_mode(),
@@ -3882,6 +4534,11 @@ class Handler(BaseHTTPRequestHandler):
                 "dbEverOk": _db_ever_ok,
                 "dbError": _db_status.get("error"),
                 "adminConfigured": _admin_password_configured(),
+                # Item 106 adoption: copy stateId into the
+                # EXPECTED_STATE_ID env var (different per service).
+                "stateId": state_id,
+                "expectedStateIdConfigured":
+                    bool(_expected_state_id()),
                 "configIssues": _startup_config_issues(),
                 "fcm": bool(os.environ.get(
                     "FIREBASE_SERVICE_ACCOUNT_JSON"))})
@@ -3979,7 +4636,7 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 messages = [m for m in messages
                             if isinstance(m, dict)
-                            and _record_app(m) == app]
+                            and _support_record_app(m) == app]
             limit = _safe_int(query.get("limit", [""])[0],
                               1, SUPPORT_PAGE_MAX) \
                 if query.get("limit") else SUPPORT_PAGE_DEFAULT
@@ -4034,7 +4691,7 @@ class Handler(BaseHTTPRequestHandler):
                 and (_ts_of(inst.get("lastSeen")
                             or inst.get("firstSeen")) or 0)
                 >= expiry_cut]
-            installs_by_app = {DEFAULT_APP: 0, "wajabati": 0}
+            installs_by_app = {"university-meals": 0, "wajabati": 0}
             for inst in live_installs:
                 installs_by_app[_record_app(inst)] += 1
             installs = [inst for inst in live_installs
@@ -4059,10 +4716,20 @@ class Handler(BaseHTTPRequestHandler):
                 except Exception:
                     pass
             health = data.get("bookingHealth", [])
-            def hsum(days):
+            # Item 98: headline health is identified installs only;
+            # anonymous rows (one IP can mint them) are reported
+            # separately and can never move the success rate.
+            identified_health = [
+                h for h in health
+                if isinstance(h, dict) and h.get("install")]
+            anon_health = [
+                h for h in health
+                if isinstance(h, dict) and not h.get("install")]
+            def hsum(days, rows=None):
                 cut = time.time() - days * 86400
                 ok = partial = fail = skipped = 0
-                for h in health:
+                for h in (identified_health if rows is None
+                          else rows):
                     try:
                         ts = datetime.fromisoformat(h["at"]).timestamp()
                     except Exception:
@@ -4084,7 +4751,7 @@ class Handler(BaseHTTPRequestHandler):
                         "successRate": round(100.0 * ok / total, 1) if total else None}
             errors = {}
             day_ago = time.time() - 86400
-            for h in health:
+            for h in identified_health:
                 try:
                     if datetime.fromisoformat(h["at"]).timestamp() < day_ago:
                         continue
@@ -4115,6 +4782,7 @@ class Handler(BaseHTTPRequestHandler):
                 "app": app,
                 "installsByApp": installs_by_app,
                 "bookingHealth": {"today": hsum(1), "week": hsum(7),
+                                  "anonToday": hsum(1, anon_health),
                                   "lastErrors": [{"error": k, "count": v}
                                                  for k, v in last_errors]},
                 "banner": data.get("banner"),
@@ -4139,6 +4807,13 @@ class Handler(BaseHTTPRequestHandler):
         gating, then the body under its own bounded limit — a
         legitimate full-thread snapshot exceeds 64 KB and used to
         stop mirroring silently."""
+        # Item 74: a disabled bridge refuses on the receive side
+        # too. The secret alone used to authenticate receives even
+        # with no peer configured / direction flags off, so turning
+        # the bridge "off" in env never actually closed the door.
+        if not _bridge_enabled():
+            self.close_connection = True
+            return self.reply(404, {"error": "bridge_disabled"})
         secret_headers = self.headers.get_all(
             "X-Bridge-Secret") or []
         given = secret_headers[0] if len(secret_headers) == 1 else ""
@@ -4426,16 +5101,12 @@ class Handler(BaseHTTPRequestHandler):
                     and body["residence"].strip():
                 updates["residence"] = _strip_surrogates(
                     body["residence"]).strip()[:120]
-            # App tag: only an explicit known value updates the
-            # record (wajabati sends app="wajabati" on every
-            # register/ping). A ping with no/unknown app — every
-            # old client — must not flip a wajabati record back to
-            # the original app; a brand-new record defaults to
-            # the original app in the mutator below, and old
-            # records without the field read as the original app.
-            sent_app = _clean_app(body.get("app"))
-            if sent_app is not None:
-                updates["app"] = sent_app
+            # App tag (item 103 rider): the server stamps its OWN
+            # app; a body claim is ignored, so an unauthenticated
+            # register/ping cannot mint installs into the sister
+            # app's stats bucket. Each app now registers against
+            # its own server, which stamps it correctly there.
+            updates["app"] = OWN_APP
             # Ping-skip (element 20): a known install pinging with
             # unchanged fields and a recent lastSeen needs no DB
             # round-trip at all — stats freshness within hours is
@@ -4630,14 +5301,20 @@ class Handler(BaseHTTPRequestHandler):
                     if not isinstance(data.get("bookingHealth"),
                                       list):
                         data["bookingHealth"] = []
-                    res, health, last_alert, dirty = \
+                    res, health, stamps, dirty = \
                         _booking_report_apply(
                             data["bookingHealth"], inst,
-                            data.get("lastAdminAlertAt", 0),
+                            {"est": data.get("lastAdminAlertAt", 0),
+                             "new": data.get(
+                                 "lastBookingNewAlertAt", 0)},
                             row, install_id, ip, now)
                     data["bookingHealth"] = health
-                    if last_alert != data.get("lastAdminAlertAt", 0):
-                        data["lastAdminAlertAt"] = last_alert
+                    if stamps["est"] != data.get(
+                            "lastAdminAlertAt", 0):
+                        data["lastAdminAlertAt"] = stamps["est"]
+                    if stamps["new"] != data.get(
+                            "lastBookingNewAlertAt", 0):
+                        data["lastBookingNewAlertAt"] = stamps["new"]
                     return res, dirty
                 result = transact(mutate)
             stored, alert, anon_stored = result
@@ -4647,11 +5324,13 @@ class Handler(BaseHTTPRequestHandler):
             # never delays the student's report acknowledgement.
             self.reply(200, {"ok": True, "stored": stored})
             if alert:
+                alert_count, alert_tier = alert
                 _push_alert_async(
                     "تنبيه فشل الحجز",
                     "فشل الحجز عند %d تثبيتات مختلفة في آخر ساعة. "
-                    "تحقق من صحة الحجز." % alert,
-                    "lastAdminAlertAt", now)
+                    "تحقق من صحة الحجز." % alert_count,
+                    "lastAdminAlertAt" if alert_tier == "est"
+                    else "lastBookingNewAlertAt", now)
             return
         if path == "/admin/banner":
             if not self.admin_guard():
@@ -4871,10 +5550,14 @@ class Handler(BaseHTTPRequestHandler):
             item = {"id": client_id if INSTALL_ID_RE.match(client_id)
                     else uuid.uuid4().hex,
                     "text": text, "at": now_iso(), "read": False,
-                    # wajabati sends app="wajabati"; no/unknown app
-                    # is the original app. This tags the inbox the
-                    # message lands in, never the student's identity.
-                    "app": _clean_app(body.get("app")) or DEFAULT_APP}
+                    # Item 103: the SERVER stamps its own app and
+                    # ignores any app claim in the body — direct
+                    # /support is unauthenticated, so honouring
+                    # app="wajabati" let anyone forge a wajabati
+                    # badge/unread/bulk-delete scope on this server.
+                    # Only the authenticated bridge mirror earns
+                    # the sister badge (source="wajabati").
+                    "app": OWN_APP}
             secret = str(body.get("threadId", ""))
             if THREAD_SECRET_RE.match(secret):
                 item["threadHash"] = _thread_hash(secret)
@@ -4886,7 +5569,30 @@ class Handler(BaseHTTPRequestHandler):
                                    body.get("matricule"), 64))[:32]
             if matricule:
                 item["matricule"] = matricule
+            # 2.8.13: place attached only with the identified
+            # option (client-side decision, shown before send).
+            # Cleaned like every identity field; absent/invalid
+            # stores no key, so anonymous stays key-free. A
+            # follow-up's identity fields are ignored by
+            # _support_add, so a thread never gains place later.
+            wilaya = _clean_wilaya(body.get("wilaya", ""))
+            if wilaya:
+                item["wilaya"] = wilaya
+            residence = _clean_support_line(
+                body.get("residence"), 120)
+            if residence:
+                item["residence"] = residence
             version = _clean_support_line(body.get("version"), 20)
+            # 2.8.14 hidden identity: anonymous-display mode from
+            # the explicit field or the "-a" version suffix the
+            # client sends for older servers; identity fields
+            # above are stored either way and withheld from the
+            # admin inbox until a gated reveal.
+            if version.endswith("-a"):
+                item["anonymous"] = True
+                version = version[:-2]
+            if body.get("anonymous") is True:
+                item["anonymous"] = True
             if version:
                 item["version"] = version
             claim_at = time.time()
@@ -4901,6 +5607,9 @@ class Handler(BaseHTTPRequestHandler):
             if status == "thread_full":
                 return self.reply(429, {"error": "thread_full"},
                                   {"Retry-After": 3600})
+            if status == "blocked":
+                return self.reply(
+                    403, {"error": "conversation_blocked"})
             # Element 15: answer the student FIRST, push after. A
             # slow/failing FCM used to hold this reply hostage, so a
             # stored message looked like a failed send and the retry
@@ -5013,6 +5722,39 @@ class Handler(BaseHTTPRequestHandler):
             if status == "ok" and _bridge_root:
                 _bridge_forward_reply(_bridge_root, reply)
             return
+        if path == "/admin/support/reveal":
+            # 2.8.14: reveal one anonymous-display identity.
+            # Admin-only (admin_guard: password header/body with
+            # the same delay/counter protections); the client
+            # additionally gates the tap behind biometric or
+            # password re-entry. The reveal is audit-logged.
+            if not self.admin_guard():
+                return
+            target = str(body.get("id", ""))
+            status, identity = transact(
+                lambda data: _support_reveal_identity(
+                    data, target, now_iso()))
+            if status == "not_found":
+                return self.reply(404, {"error": "not_found"})
+            return self.reply(200, {"ok": True,
+                                    "identity": identity})
+        if path == "/admin/support/block":
+            # 2.8.13 abuse handling: stop / un-stop one
+            # conversation. Admin-only like every support action;
+            # body {id, blocked: bool}. A stopped thread refuses
+            # student follow-ups (403 conversation_blocked) but
+            # stays readable/replyable/deletable here.
+            if not self.admin_guard():
+                return
+            if not isinstance(body.get("blocked"), bool):
+                return self.reply(400, {"error": "bad_blocked"})
+            target = str(body.get("id", ""))
+            status = transact(lambda data: _support_set_blocked(
+                data, target, body["blocked"]))
+            if status == "not_found":
+                return self.reply(404, {"error": "not_found"})
+            return self.reply(200, {"ok": True,
+                                    "blocked": body["blocked"]})
         if path == "/admin/support/read":
             if not self.admin_guard():
                 return
@@ -5033,7 +5775,7 @@ class Handler(BaseHTTPRequestHandler):
                 for m in data["supportMessages"]:
                     if str(m.get("id")) == target and (
                             not app_explicit
-                            or _record_app(m) == app):
+                            or _support_record_app(m) == app):
                         changed = bool(m.get("read")) != want_read
                         m["read"] = want_read
                         return ((True, _support_unread(data, app)),
@@ -5062,7 +5804,7 @@ class Handler(BaseHTTPRequestHandler):
                 for m in data["supportMessages"]:
                     if str(m.get("id")) == target and (
                             not app_explicit
-                            or _record_app(m) == app):
+                            or _support_record_app(m) == app):
                         # Bridged conversation (39/44): tombstone
                         # locally, propagate to the peer below, so
                         # the mirror/source cannot resurrect it.
@@ -5117,12 +5859,23 @@ class Handler(BaseHTTPRequestHandler):
                 lambda data: _support_bulk(
                     data, action, ids, scope, app, app_explicit),
                 allow_shrink=True)
-            # Propagate bridged delete/read after commit (39/44).
-            for root in roots[:SUPPORT_MAX_STORED]:
-                if action == "delete":
-                    _bridge_forward_delete(root)
-                else:
-                    _bridge_forward_read(root, action == "read")
+            # Propagate bridged delete/read after commit (39/44)
+            # through the durable outbox (item 75): ONE enqueue
+            # transaction for the whole bulk, drained sequentially
+            # — never 500 threads against the peer's lane limit.
+            events = [
+                ("/bridge/support-delete", {"rootId": root})
+                if action == "delete" else
+                ("/bridge/support-read",
+                 {"rootId": root, "read": action == "read"})
+                for root in roots[:SUPPORT_MAX_STORED]]
+            if events:
+                try:
+                    _bridge_enqueue_many(events)
+                except Exception as exc:
+                    print("bridge bulk enqueue failed:",
+                          type(exc).__name__, file=sys.stderr,
+                          flush=True)
             return self.reply(200, {"ok": True, "affected": affected,
                                     "app": app, "unread": unread})
         return self.reply(404, {"error": "not_found"})
