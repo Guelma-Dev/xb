@@ -3591,14 +3591,19 @@ def fcm_payload(title, body_text, ann_id=None, topic=None,
         # Fail-soft: no id is required for the push to be valid.
         android["collapse_key"] = "admin-alert"
         android["notification"] = {"tag": "admin-alert"}
-    return {"message": {
-        "topic": topic or FCM_TOPIC,
-        "notification": {"title": title, "body": body_text},
+    msg = {
+        "topic": topic or FCM_TOPIC,}
+    if typ != "booking_run":
+        # booking_run is data-only high priority so the app runs
+        # the booking round in background instead of traying it.
+        msg["notification"] = {"title": title, "body": body_text}
+    msg.update({
         "data": {"type": typ, "title": title, "body": body_text,
                  "id": bell_id,
                  "dest": FCM_DEST_BY_TYPE.get(typ, "announcements")},
         "android": android,
-    }}
+    })
+    return {"message": msg}
 
 
 def fcm_payload_bytes(title, body_text, ann_id=None, topic=None,
@@ -5031,6 +5036,31 @@ class Handler(BaseHTTPRequestHandler):
 
             return self.reply(200, dict(
                 {"ok": True}, **transact(mutate_stop)))
+        if path == "/admin/booking-run":
+            # Emergency trigger: signal every app to run its normal
+            # booking round now. Each phone still respects its own
+            # selection, stop-all and manual cancels; booking is
+            # tomorrow..+3, never same-day. Same admin guard.
+            body = self.read_json()
+            if body is None:
+                status, error = self._json_error
+                return self.reply(status, {"error": error})
+            raw_password = body.get("password") if isinstance(body, dict) else None
+            given_b = raw_password.encode("utf-8") \
+                if isinstance(raw_password, str) and raw_password else None
+            if not self.admin_guard(given_b):
+                return
+            run = {"id": int(time.time() * 1000), "at": now_iso()}
+            def mutate_run(data):
+                data["bookingRun"] = dict(run)
+                return {"installs": len(data.get("installs", {}))}, True
+            counts = transact(mutate_run)
+            sent, detail = send_fcm(
+                "تشغيل الحجز", "بدأ تشغيل الحجز التلقائي.",
+                run["id"], FCM_TOPIC, "booking_run")
+            return self.reply(200, {"ok": True, "run": run,
+                                    "fcmSent": sent, "detail": detail,
+                                    **counts})
         if _lane_for_path(path) == "admin":
             # Item 63: authenticate BEFORE reading the body — a
             # wrong-password flood no longer makes the server read
