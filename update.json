@@ -4,6 +4,6 @@
   "apkUrl": "https://guelma-dev.github.io/xb/university-meals-2.8.18-115c1daa.apk",
   "size": 1044666,
   "sha256": "115c1daade6b37152fd63cfc8113ef46f332ea55844ca97f513d46b2c92bb3cd",
-  "mandatory": false,
+  "mandatory": true,
   "notes": "تحديث لإصلاح بعض المشاكل"
 }
